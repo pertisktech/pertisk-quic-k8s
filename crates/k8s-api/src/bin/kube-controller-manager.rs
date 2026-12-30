@@ -28,6 +28,9 @@ const WATCHES: &[&str] = &[
     "/apis/apps/v1/statefulsets",
     "/apis/batch/v1/jobs",
     "/api/v1/services",
+    "/api/v1/persistentvolumes",
+    "/api/v1/persistentvolumeclaims",
+    "/apis/storage.k8s.io/v1/storageclasses",
 ];
 
 fn main() {

@@ -80,7 +80,10 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
             endpoints += 1;
         }
     }
-    let bound_pvcs = ensure_pvc_bindings(client).unwrap_or(0);
+    let bound_pvcs = crate::storage::ensure_pvc_bindings(client).unwrap_or_else(|err| {
+        eprintln!("storage controller: {err}");
+        0
+    });
     let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs, &all_nodes)
         .unwrap_or(0);
     let hpas = crate::hpa::ensure_hpas(client).unwrap_or_else(|err| {
@@ -1783,57 +1786,6 @@ fn orphaned_pods(
 
 fn detect_host_ip(apiserver: std::net::SocketAddr) -> String {
     crate::kubelet_sync::detect_node_ip(apiserver)
-}
-
-fn ensure_pvc_bindings(client: &Client) -> Result<usize, ApiError> {
-    let mut pvs = list_items(client, "/api/v1/persistentvolumes")?;
-    let pvcs = list_items(client, "/api/v1/persistentvolumeclaims")?;
-    let mut bound = 0usize;
-    for mut pvc in pvcs {
-        let phase = pvc["status"]["phase"].as_str().unwrap_or("Pending");
-        if phase == "Bound" || !pvc["spec"]["volumeName"].as_str().unwrap_or("").is_empty() {
-            continue;
-        }
-        let pvc_ns = pvc["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
-        let pvc_name = pvc["metadata"]["name"].as_str().unwrap_or("").to_string();
-        let want_class = pvc["spec"]["storageClassName"].as_str().unwrap_or("");
-        let Some(pv) = pvs.iter_mut().find(|pv| {
-            let pv_phase = pv["status"]["phase"].as_str().unwrap_or("Available");
-            let pv_class = pv["spec"]["storageClassName"].as_str().unwrap_or("");
-            pv_phase == "Available" && pv["spec"]["claimRef"].is_null() && pv_class == want_class
-        }) else {
-            continue;
-        };
-        let pv_name = pv["metadata"]["name"].as_str().unwrap_or("").to_string();
-        pv["spec"]["claimRef"] = json!({
-            "namespace": pvc_ns,
-            "name": pvc_name,
-            "uid": pvc["metadata"]["uid"]
-        });
-        pv["status"] = json!({"phase": "Bound"});
-        let pv_path = format!("/api/v1/persistentvolumes/{pv_name}");
-        client.put_json(&pv_path, pv)?;
-
-        pvc["spec"]["volumeName"] = json!(pv_name);
-        pvc["status"] = json!({
-            "phase": "Bound",
-            "accessModes": pvc["spec"]["accessModes"].clone(),
-            "capacity": pv["spec"]["capacity"].clone()
-        });
-        let pvc_path = format!("/api/v1/namespaces/{pvc_ns}/persistentvolumeclaims/{pvc_name}");
-        client.put_json(&pvc_path, &pvc)?;
-        emit_event(
-            client,
-            &pvc_ns,
-            "PersistentVolumeClaim",
-            &pvc_name,
-            "Bound",
-            &format!("Bound claim {pvc_ns}/{pvc_name} to volume {pv_name}"),
-            "kube-controller-manager",
-        );
-        bound += 1;
-    }
-    Ok(bound)
 }
 
 fn ensure_garbage_collection(

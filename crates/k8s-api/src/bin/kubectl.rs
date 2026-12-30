@@ -24,6 +24,9 @@ struct Cli {
     /// Log verbosity (accepted for kubectl compatibility).
     #[arg(short = 'v', long = "v", global = true, hide = true)]
     verbosity: Option<String>,
+    /// Namespace scope. Accepted anywhere, including `kubectl -n NS rollout restart`.
+    #[arg(short = 'n', long, global = true, default_value = "default")]
+    namespace: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -35,8 +38,6 @@ enum Command {
     /// List or describe objects: `TYPE[,TYPE]`, `TYPE NAME…` or `TYPE/NAME…`.
     Get {
         targets: Vec<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         /// List namespaced objects in every namespace.
         #[arg(short = 'A', long)]
         all_namespaces: bool,
@@ -63,8 +64,6 @@ enum Command {
     Top {
         resource: String,
         name: Option<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(short = 'A', long = "all-namespaces")]
         all_namespaces: bool,
         #[arg(long = "no-headers")]
@@ -74,16 +73,12 @@ enum Command {
     Scale {
         resource: String,
         name: Option<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long)]
         replicas: u64,
     },
     /// Wait for a condition on one or more resources.
     Wait {
         targets: Vec<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(short = 'A', long = "all-namespaces")]
         all_namespaces: bool,
         #[arg(short = 'l', long)]
@@ -147,8 +142,6 @@ enum Command {
     Label {
         #[arg(required = true)]
         args: Vec<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         /// Existing values are always replaced; accepted for kubectl compatibility.
         #[arg(long)]
         overwrite: bool,
@@ -157,8 +150,6 @@ enum Command {
     Annotate {
         #[arg(required = true)]
         args: Vec<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long)]
         overwrite: bool,
     },
@@ -167,8 +158,6 @@ enum Command {
         name: String,
         #[arg(long)]
         image: String,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long)]
         port: Option<u16>,
         /// Pod restart policy: Always, OnFailure or Never.
@@ -190,8 +179,6 @@ enum Command {
     Expose {
         resource: String,
         name: String,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long)]
         port: u16,
         #[arg(long = "target-port")]
@@ -225,8 +212,6 @@ enum Command {
     Patch {
         resource: String,
         name: String,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long = "type", default_value = "strategic")]
         patch_type: String,
         #[arg(short = 'p', long = "patch")]
@@ -235,8 +220,6 @@ enum Command {
     /// Delete objects: `TYPE NAME…`, `TYPE/NAME…`, `TYPE -l SEL`, `TYPE --all`, or `-f FILE`.
     Delete {
         targets: Vec<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(short = 'A', long = "all-namespaces")]
         all_namespaces: bool,
         #[arg(short = 'f', long)]
@@ -266,8 +249,6 @@ enum Command {
     Describe {
         resource: String,
         name: String,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
     },
     /// Create a namespace, configmap, or secret.
     Create {
@@ -276,8 +257,6 @@ enum Command {
     },
     /// Print the log kubelet recorded for a pod.
     Logs {
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         pod: String,
         #[arg(short = 'c', long)]
         container: Option<String>,
@@ -303,8 +282,6 @@ enum Command {
     },
     /// Forward local ports to a pod, or to a pod selected by a service or workload.
     PortForward {
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         /// TYPE/NAME (pod, service, deployment, replicaset, statefulset, daemonset) or a pod name.
         resource: String,
         /// [LOCAL:]REMOTE pairs. A single port is used for both; `:REMOTE` picks a free local port.
@@ -319,8 +296,6 @@ enum Command {
     },
     /// Run a command in a pod via the apiserver, which proxies it to kubelet.
     Exec {
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         pod: String,
         /// Container name. Defaults to the only container, or the first container when unset.
         #[arg(short = 'c', long)]
@@ -338,8 +313,6 @@ enum Command {
     Debug {
         /// Target, e.g. `node/k8s-rust-master`.
         target: String,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long, default_value = "busybox")]
         image: String,
         /// Debugging profile: `legacy`, `general`, `netadmin`, or `sysadmin`.
@@ -368,14 +341,10 @@ enum RolloutCommand {
     Restart {
         resource: String,
         name: Option<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
     },
     Status {
         resource: String,
         name: Option<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         /// Keep polling until the rollout finishes.
         #[arg(short = 'w', long, num_args = 0..=1, require_equals = true,
               default_missing_value = "true", default_value_t = true, action = clap::ArgAction::Set)]
@@ -407,8 +376,6 @@ enum SetCommand {
     Env {
         #[arg(required = true)]
         args: Vec<String>,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(short = 'c', long = "containers")]
         containers: Option<String>,
     },
@@ -423,8 +390,6 @@ enum CreateCommand {
     #[command(alias = "cm")]
     Configmap {
         name: String,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long = "from-literal")]
         from_literal: Vec<String>,
     },
@@ -433,8 +398,6 @@ enum CreateCommand {
         /// Secret type (e.g. generic).
         kind: String,
         name: String,
-        #[arg(short = 'n', long, default_value = "default")]
-        namespace: String,
         #[arg(long = "from-literal")]
         from_literal: Vec<String>,
     },
@@ -447,11 +410,11 @@ fn main() {
         println!("{}", k8s_component::version_text(k8s_component::Component::Kubectl));
         return;
     }
-    // Upstream kubectl accepts globals anywhere; clap only sees them before the
-    // subcommand unless marked global. Hoist common IDE forms like
-    // `kubectl -n kube-system exec ...` so -n is not rejected as an unknown top-level flag.
+    // `--address` is a port-forward flag; hoist IDE forms like
+    // `kubectl --address 127.0.0.1 port-forward ...` so clap accepts them.
     let args = hoist_global_flags(args);
     let cli = Cli::parse_from(std::iter::once(String::from("kubectl")).chain(args));
+    let namespace = cli.namespace.clone();
     if let Some(server) = cli.server.as_deref().filter(|s| !s.is_empty()) {
         k8s_api::set_server_override(server);
     }
@@ -484,7 +447,6 @@ fn main() {
         }
         Command::Get {
             targets,
-            namespace,
             all_namespaces,
             watch,
             output,
@@ -527,7 +489,6 @@ fn main() {
         Command::Top {
             resource,
             name,
-            namespace,
             all_namespaces,
             no_headers,
         } => {
@@ -538,7 +499,6 @@ fn main() {
         Command::Scale {
             resource,
             name,
-            namespace,
             replicas,
         } => match split_type_name(&resource, name) {
             (resource, Some(name)) => k8s_api::scale(&kubeconfig, &resource, &namespace, &name, replicas),
@@ -546,7 +506,6 @@ fn main() {
         },
         Command::Wait {
             targets,
-            namespace,
             all_namespaces,
             selector,
             all,
@@ -612,7 +571,6 @@ fn main() {
         Command::Set { action } => match action {
             SetCommand::Env {
                 args,
-                namespace,
                 containers,
             } => {
                 let split = args.iter().position(|a| a.contains('=') || a.ends_with('-')).unwrap_or(args.len());
@@ -629,7 +587,6 @@ fn main() {
             RolloutCommand::Restart {
                 resource,
                 name,
-                namespace,
             } => match name.or_else(|| resource.split_once('/').map(|(_, n)| n.to_string())) {
                 Some(nm) => {
                     let res = resource.split('/').next().unwrap_or(&resource);
@@ -642,7 +599,6 @@ fn main() {
             RolloutCommand::Status {
                 resource,
                 name,
-                namespace,
                 watch,
                 timeout,
             } => match split_type_name(&resource, name) {
@@ -656,7 +612,6 @@ fn main() {
         },
         Command::Label {
             args,
-            namespace,
             overwrite: _,
         } => label_args(&args).and_then(|(objects, updates)| {
             each_object(&objects, |res, name| {
@@ -665,7 +620,6 @@ fn main() {
         }),
         Command::Annotate {
             args,
-            namespace,
             overwrite: _,
         } => label_args(&args).and_then(|(objects, updates)| {
             each_object(&objects, |res, name| {
@@ -675,7 +629,6 @@ fn main() {
         Command::Run {
             name,
             image,
-            namespace,
             port,
             restart,
             env,
@@ -699,7 +652,6 @@ fn main() {
         Command::Expose {
             resource,
             name,
-            namespace,
             port,
             target_port,
             svc_type,
@@ -726,13 +678,11 @@ fn main() {
         Command::Patch {
             resource,
             name,
-            namespace,
             patch_type,
             patch,
         } => k8s_api::patch_resource(&kubeconfig, &resource, &namespace, &name, &patch_type, &patch),
         Command::Delete {
             targets,
-            namespace,
             all_namespaces,
             filename,
             selector,
@@ -772,26 +722,22 @@ fn main() {
         Command::Describe {
             resource,
             name,
-            namespace,
         } => k8s_api::describe(&kubeconfig, &resource, &namespace, &name),
         Command::Create { target } => match target {
             CreateCommand::Namespace { name } => k8s_api::create_namespace(&kubeconfig, &name),
             CreateCommand::Configmap {
                 name,
-                namespace,
                 from_literal,
             } => parse_literals(&from_literal)
                 .and_then(|pairs| k8s_api::create_configmap(&kubeconfig, &namespace, &name, &pairs)),
             CreateCommand::Secret {
                 kind: _,
                 name,
-                namespace,
                 from_literal,
             } => parse_literals(&from_literal)
                 .and_then(|pairs| k8s_api::create_secret(&kubeconfig, &namespace, &name, &pairs)),
         },
         Command::Logs {
-            namespace,
             pod,
             container,
             tail,
@@ -860,7 +806,6 @@ fn main() {
             }
         }
         Command::PortForward {
-            namespace,
             resource,
             ports,
             address,
@@ -873,7 +818,6 @@ fn main() {
             return;
         }
         Command::Exec {
-            namespace,
             pod,
             container,
             stdin,
@@ -933,7 +877,6 @@ fn main() {
         }
         Command::Debug {
             target,
-            namespace,
             image,
             profile,
             stdin: debug_stdin,
@@ -1504,9 +1447,9 @@ fn forward_connection(
     Ok(())
 }
 
-/// Move `-n` / `--namespace` / `--address` that appear before the subcommand to just after it.
-/// Upstream kubectl accepts `kubectl -n ns --address 127.0.0.1 port-forward ...`; clap rejects
-/// unknown top-level flags.
+/// Move `--address` that appears before the subcommand to just after it.
+/// `port-forward` owns that flag; clap rejects it as an unknown top-level flag.
+/// `-n` / `--namespace` are global on `Cli` and can stay anywhere.
 fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
     const COMMANDS: &[&str] = &[
         "version",
@@ -1550,7 +1493,7 @@ fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
     let mut i = 0;
     while i < cmd_idx {
         let arg = &args[i];
-        if arg == "-n" || arg == "--namespace" || arg == "--address" {
+        if arg == "--address" {
             moved.push(arg.clone());
             if i + 1 < cmd_idx && !args[i + 1].starts_with('-') {
                 moved.push(args[i + 1].clone());
@@ -1560,7 +1503,7 @@ fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
             }
             continue;
         }
-        if arg.starts_with("--namespace=") || arg.starts_with("--address=") {
+        if arg.starts_with("--address=") {
             moved.push(arg.clone());
             i += 1;
             continue;
@@ -1727,22 +1670,73 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    fn parse(list: &[&str]) -> Cli {
+        let hoisted = hoist_global_flags(args(list));
+        Cli::try_parse_from(std::iter::once("kubectl".to_string()).chain(hoisted)).unwrap()
+    }
+
     #[test]
-    fn address_and_namespace_before_port_forward_are_hoisted() {
+    fn address_and_namespace_before_port_forward_parse() {
         let hoisted = hoist_global_flags(args(&[
             "-n", "apps", "--address", "127.0.0.1", "port-forward", "service/web", "8080:80",
         ]));
         assert_eq!(
             hoisted,
-            args(&["port-forward", "-n", "apps", "--address", "127.0.0.1", "service/web", "8080:80"])
+            args(&["-n", "apps", "port-forward", "--address", "127.0.0.1", "service/web", "8080:80"])
         );
-        let cli = Cli::try_parse_from(std::iter::once("kubectl".to_string()).chain(hoisted)).unwrap();
-        let Command::PortForward { namespace, resource, ports, address, .. } = cli.command else {
+        let cli = parse(&[
+            "-n", "apps", "--address", "127.0.0.1", "port-forward", "service/web", "8080:80",
+        ]);
+        assert_eq!(cli.namespace, "apps");
+        let Command::PortForward { resource, ports, address, .. } = cli.command else {
             panic!("expected port-forward");
         };
-        assert_eq!((namespace.as_str(), resource.as_str()), ("apps", "service/web"));
+        assert_eq!(resource, "service/web");
         assert_eq!(ports, args(&["8080:80"]));
         assert_eq!(address, args(&["127.0.0.1"]));
+    }
+
+    #[test]
+    fn namespace_before_nested_rollout_parses() {
+        let restart = parse(&[
+            "--kubeconfig",
+            "/tmp/kubeconfig",
+            "-n",
+            "cert-manager",
+            "rollout",
+            "restart",
+            "deploy/cert-manager",
+        ]);
+        assert_eq!(restart.namespace, "cert-manager");
+        let Command::Rollout {
+            action: RolloutCommand::Restart { resource, name },
+        } = restart.command
+        else {
+            panic!("expected rollout restart");
+        };
+        assert_eq!((resource.as_str(), name.as_deref()), ("deploy/cert-manager", None));
+
+        let status = parse(&[
+            "-n",
+            "cert-manager",
+            "rollout",
+            "status",
+            "deploy/cert-manager",
+            "--timeout=120s",
+        ]);
+        assert_eq!(status.namespace, "cert-manager");
+        let Command::Rollout {
+            action: RolloutCommand::Status { resource, timeout, .. },
+        } = status.command
+        else {
+            panic!("expected rollout status");
+        };
+        assert_eq!((resource.as_str(), timeout.as_str()), ("deploy/cert-manager", "120s"));
+
+        let after = parse(&["rollout", "restart", "deploy/cert-manager", "-n", "cert-manager"]);
+        assert_eq!(after.namespace, "cert-manager");
+        let between = parse(&["rollout", "-n", "cert-manager", "restart", "deploy/cert-manager"]);
+        assert_eq!(between.namespace, "cert-manager");
     }
 
     #[test]

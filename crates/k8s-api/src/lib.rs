@@ -31,6 +31,7 @@ mod reconcile;
 mod runtime;
 mod sa_token;
 mod server;
+mod storage;
 mod store;
 mod watch;
 mod webhook;
