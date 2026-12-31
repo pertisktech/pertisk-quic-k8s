@@ -91,6 +91,7 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
             {"apiGroups": [""], "resources": ["endpoints", "events", "persistentvolumes", "persistentvolumeclaims"], "verbs": ["get", "list", "watch", "create", "update"]},
             {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"], "verbs": ["get", "list", "watch", "create", "update", "delete"]},
             {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "create", "update"]},
+            {"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get", "list", "watch"]},
         ]),
     ));
     objects.extend(bootstrap_role(
@@ -166,6 +167,11 @@ fn ensure_upgraded_rules(store: &Store) {
         store,
         "system:kube-controller-manager",
         json!({"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list", "watch", "create", "update"]}),
+    );
+    ensure_rule(
+        store,
+        "system:kube-controller-manager",
+        json!({"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get", "list", "watch"]}),
     );
 }
 
@@ -1184,6 +1190,7 @@ mod tests {
         assert!(can(manager, "GET", "/apis/autoscaling/v2/horizontalpodautoscalers", ""));
         assert!(can(manager, "PUT", "/apis/autoscaling/v2/namespaces/web/horizontalpodautoscalers/web", ""));
         assert!(can(manager, "PUT", "/apis/apps/v1/namespaces/web/deployments/web", ""), "HPA rescales");
+        assert!(can(manager, "GET", "/apis/storage.k8s.io/v1/storageclasses", "watch=1"));
         assert!(!can(manager, "PUT", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/x", ""));
 
         let scheduler = "system:kube-scheduler";
@@ -1261,6 +1268,10 @@ mod tests {
         assert!(
             allowed(&store, "system:kube-controller-manager", &groups, "GET", "/apis/autoscaling/v2/horizontalpodautoscalers", "", b""),
             "upgraded clusters gain the HPA rule"
+        );
+        assert!(
+            allowed(&store, "system:kube-controller-manager", &groups, "GET", "/apis/storage.k8s.io/v1/storageclasses", "watch=1", b""),
+            "upgraded clusters gain the StorageClass watch"
         );
         let (_, role) = store.handle(
             "GET",
