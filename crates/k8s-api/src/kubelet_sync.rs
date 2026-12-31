@@ -180,7 +180,12 @@ fn upsert_node(
     }
     node["status"] = status;
     client.put_json(&path, &node)?;
-    renew_node_lease(client, name)?;
+    // Lease renew must not block pod start. A missing kube-node-lease
+    // namespace or a denied lease write would otherwise leave scheduled
+    // pods Pending while the node still heartbeats Ready.
+    if let Err(err) = renew_node_lease(client, name) {
+        eprintln!("kubelet: node lease: {err}");
+    }
     Ok((name.to_string(), ips))
 }
 

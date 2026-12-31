@@ -17,12 +17,30 @@ const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
 /// missing. An existing object is left alone, so an edit by an operator survives a restart.
 /// Clusters seeded before a role gained a rule get that rule appended.
 pub fn seed_bootstrap_roles(store: &Store) {
+    seed_system_namespaces(store);
     for (path, object) in bootstrap_objects() {
         if store.handle("GET", &path, b"").0 == 404 {
             store.handle("PUT", &path, object.to_string().as_bytes());
         }
     }
     ensure_upgraded_rules(store);
+}
+
+/// Kubernetes creates these namespaces at bootstrap. `kube-node-lease` must
+/// exist so kubelets can renew their heartbeat Lease.
+fn seed_system_namespaces(store: &Store) {
+    for name in ["default", "kube-system", "kube-public", "kube-node-lease"] {
+        let path = format!("/api/v1/namespaces/{name}");
+        if store.handle("GET", &path, b"").0 != 404 {
+            continue;
+        }
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": name}
+        });
+        store.handle("PUT", &path, body.to_string().as_bytes());
+    }
 }
 
 /// Seed `extension-apiserver-authentication` so aggregated API clients
@@ -313,6 +331,10 @@ fn node_builtin(store: &Store, node: &str, attrs: &Attrs, path: &str, body: &[u8
         // Kubelet authn/authz of its own HTTPS endpoints (upstream `system:node`).
         ("authentication.k8s.io", "tokenreviews", "create") => true,
         ("authorization.k8s.io", "subjectaccessreviews", "create") => true,
+        // Node heartbeat lease. PUT maps to the `update` verb even on create.
+        ("coordination.k8s.io", "leases", "get" | "create" | "update" | "patch") => {
+            attrs.namespace == "kube-node-lease" && attrs.name == node
+        }
         _ => false,
     }
 }
@@ -1180,6 +1202,16 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_creates_kube_node_lease_namespace() {
+        let store = Store::default();
+        seed_bootstrap_roles(&store);
+        assert_eq!(
+            store.handle("GET", "/api/v1/namespaces/kube-node-lease", b"").0,
+            200
+        );
+    }
+
+    #[test]
     fn reseeding_adds_missing_scheduler_lease_verbs() {
         let store = Store::default();
         store.handle(
@@ -1326,6 +1358,42 @@ mod tests {
             "/api/v1/namespaces/default/secrets/token",
             "",
             br#"{"metadata":{"name":"token"}}"#
+        ));
+        assert!(allowed(
+            &store,
+            worker,
+            &groups,
+            "GET",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker",
+            "",
+            b""
+        ));
+        assert!(allowed(
+            &store,
+            worker,
+            &groups,
+            "PUT",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/worker",
+            "",
+            br#"{"metadata":{"name":"worker","namespace":"kube-node-lease"}}"#
+        ));
+        assert!(!allowed(
+            &store,
+            worker,
+            &groups,
+            "PUT",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/edge",
+            "",
+            br#"{"metadata":{"name":"edge","namespace":"kube-node-lease"}}"#
+        ));
+        assert!(!allowed(
+            &store,
+            worker,
+            &groups,
+            "GET",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/worker",
+            "",
+            b""
         ));
         assert!(node_sees(
             &serde_json::json!({"kind":"Pod","spec":{"nodeName":"worker"}}),
