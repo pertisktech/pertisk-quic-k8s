@@ -41,7 +41,10 @@ struct Cli {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--version" || arg == "-V" || arg == "version") {
+    if args
+        .iter()
+        .any(|arg| arg == "--version" || arg == "-V" || arg == "version")
+    {
         println!(
             "{}",
             k8s_component::version_text(k8s_component::Component::KubeApiserver)
@@ -70,7 +73,10 @@ fn main() {
         Ok(config) => config,
         Err(err) => {
             eprintln!("kube-apiserver: {err}");
-            eprintln!("run kubeadm init --root-dir {} first", cli.root_dir.display());
+            eprintln!(
+                "run kubeadm init --root-dir {} first",
+                cli.root_dir.display()
+            );
             std::process::exit(1);
         }
     };
@@ -90,13 +96,18 @@ fn serve(config: ServerConfig, allow_tcp: bool) -> Result<(), k8s_api::ApiError>
         let handle = k8s_api::spawn_background_with_tcp(config, allow_tcp)?;
         eprintln!("kube-apiserver listening on {} (HTTP/3)", handle.addr);
         if allow_tcp {
-            eprintln!("kube-apiserver listening on {} (TCP HTTP/2 + HTTP/1.1)", handle.addr);
+            eprintln!(
+                "kube-apiserver listening on {} (TCP HTTP/2 + HTTP/1.1)",
+                handle.addr
+            );
         }
         eprintln!("etcd listening on {} (gRPC)", handle.etcd_addr);
         if handle.addr != bind && bind.port() != 0 {
             eprintln!("kube-apiserver: bound {} instead of {bind}", handle.addr);
         }
-        tokio::signal::ctrl_c().await.map_err(k8s_api::ApiError::message)?;
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(k8s_api::ApiError::message)?;
         eprintln!("kube-apiserver shutting down");
         drop(handle);
         Ok(())

@@ -204,7 +204,9 @@ impl Target {
         let endpoints = parse_endpoints(servers, tls.is_some())?;
         let tls = if endpoints.iter().any(|e| e.tls) {
             let files = tls.ok_or_else(|| {
-                ApiError::message("https etcd servers need --etcd-cafile, --etcd-certfile and --etcd-keyfile")
+                ApiError::message(
+                    "https etcd servers need --etcd-cafile, --etcd-certfile and --etcd-keyfile",
+                )
             })?;
             Some(std::sync::Arc::new(client_tls(files)?))
         } else {
@@ -227,12 +229,19 @@ fn parse_endpoints(servers: &str, default_tls: bool) -> Result<Vec<Endpoint>, Ap
         let rest = rest.trim_end_matches('/');
         let (host, port) = match rest.rsplit_once(':') {
             Some((host, port)) if !host.is_empty() && !host.ends_with(':') => (host, port),
-            _ => return Err(ApiError::message(format!("etcd server '{raw}' needs host:port"))),
+            _ => {
+                return Err(ApiError::message(format!(
+                    "etcd server '{raw}' needs host:port"
+                )))
+            }
         };
         let port: u16 = port
             .parse()
             .map_err(|_| ApiError::message(format!("etcd server '{raw}' has an invalid port")))?;
-        let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         endpoints.push(Endpoint { host, port, tls });
     }
     if endpoints.is_empty() {
@@ -244,7 +253,8 @@ fn parse_endpoints(servers: &str, default_tls: bool) -> Result<Vec<Endpoint>, Ap
 fn client_tls(files: &TlsFiles) -> Result<rustls::ClientConfig, ApiError> {
     crate::client::install_crypto();
     let read = |path: &Path| {
-        fs::read_to_string(path).map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))
+        fs::read_to_string(path)
+            .map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))
     };
     let mut roots = rustls::RootCertStore::empty();
     for cert in crate::client::load_certs(&read(&files.ca)?)? {
@@ -338,7 +348,10 @@ impl Client {
         let (jobs_tx, jobs_rx) = async_mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(runtime) => runtime,
                 Err(err) => {
                     let _ = ready_tx.send(Err(err.to_string()));
@@ -381,7 +394,12 @@ impl Client {
 
     /// Put only if the key is still in the state the caller read. `Ok(None)`
     /// means another writer got there first.
-    pub(crate) fn put_if(&self, key: &str, value: &[u8], expect: Expect) -> Result<Option<u64>, String> {
+    pub(crate) fn put_if(
+        &self,
+        key: &str,
+        value: &[u8],
+        expect: Expect,
+    ) -> Result<Option<u64>, String> {
         let message = encode_txn_put(key, value, expect);
         let body = match &self.inner {
             ClientInner::Local { db } => {
@@ -480,10 +498,7 @@ impl Client {
                 Ok(db.revision)
             }
             ClientInner::Remote { .. } => {
-                let body = self.call(
-                    "/etcdserverpb.KV/Range",
-                    encode_range("\0", "", false),
-                )?;
+                let body = self.call("/etcdserverpb.KV/Range", encode_range("\0", "", false))?;
                 revision_of(&body)
             }
         }
@@ -553,7 +568,11 @@ impl Client {
         match &self.inner {
             ClientInner::Local { .. } => Ok(()),
             ClientInner::Remote { .. } => self
-                .call_within("/etcdserverpb.KV/Range", encode_range("\0", "", false), timeout)
+                .call_within(
+                    "/etcdserverpb.KV/Range",
+                    encode_range("\0", "", false),
+                    timeout,
+                )
                 .map(|_| ()),
         }
     }
@@ -562,18 +581,22 @@ impl Client {
         self.call_within(path, message, CALL_TIMEOUT)
     }
 
-    fn call_within(&self, path: &str, message: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, String> {
+    fn call_within(
+        &self,
+        path: &str,
+        message: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
         let ClientInner::Remote { jobs, .. } = &self.inner else {
             return Err("etcd local client cannot use gRPC call".into());
         };
         let (reply_tx, reply_rx) = mpsc::channel();
-        jobs
-            .send(Job {
-                path: path.to_string(),
-                message,
-                reply: reply_tx,
-            })
-            .map_err(|_| "etcd client stopped".to_string())?;
+        jobs.send(Job {
+            path: path.to_string(),
+            message,
+            reply: reply_tx,
+        })
+        .map_err(|_| "etcd client stopped".to_string())?;
         reply_rx
             .recv_timeout(timeout)
             .map_err(|_| "etcd call timed out".to_string())?
@@ -596,7 +619,11 @@ impl Drop for Client {
     }
 }
 
-async fn run_client(target: Target, mut jobs: async_mpsc::UnboundedReceiver<Job>, ready: Sender<Result<(), String>>) {
+async fn run_client(
+    target: Target,
+    mut jobs: async_mpsc::UnboundedReceiver<Job>,
+    ready: Sender<Result<(), String>>,
+) {
     let mut next = 0;
     let mut conn = match dial_any(&target, &mut next).await {
         Ok(conn) => {
@@ -612,7 +639,8 @@ async fn run_client(target: Target, mut jobs: async_mpsc::UnboundedReceiver<Job>
         if job.path.is_empty() {
             break;
         }
-        let reply = call_with_failover(&target, &mut conn, &mut next, &job.path, &job.message).await;
+        let reply =
+            call_with_failover(&target, &mut conn, &mut next, &job.path, &job.message).await;
         let _ = job.reply.send(reply);
     }
 }
@@ -702,7 +730,10 @@ async fn grpc_call(
     };
     let (parts, mut body) = response.into_parts();
     if parts.status != http::StatusCode::OK {
-        return Err(CallError::Sent(Some(send), format!("etcd HTTP {}", parts.status)));
+        return Err(CallError::Sent(
+            Some(send),
+            format!("etcd HTTP {}", parts.status),
+        ));
     }
     if let Some(err) = grpc_error(&parts.headers) {
         return Err(CallError::Sent(Some(send), err));
@@ -738,7 +769,10 @@ fn grpc_error(headers: &http::HeaderMap) -> Option<String> {
         .get("grpc-message")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    Some(format!("etcd grpc status {}: {message}", status.to_str().unwrap_or("?")))
+    Some(format!(
+        "etcd grpc status {}: {message}",
+        status.to_str().unwrap_or("?")
+    ))
 }
 
 async fn accept_loop(
@@ -1037,11 +1071,19 @@ impl Db {
         let succeeded = txn.compares.iter().all(|compare| {
             let record = self.keys.get(&compare.key);
             match compare.target {
-                CompareTarget::Create => record.map(|r| r.create_revision).unwrap_or(0) == compare.revision,
-                CompareTarget::Mod => record.map(|r| r.mod_revision).unwrap_or(0) == compare.revision,
+                CompareTarget::Create => {
+                    record.map(|r| r.create_revision).unwrap_or(0) == compare.revision
+                }
+                CompareTarget::Mod => {
+                    record.map(|r| r.mod_revision).unwrap_or(0) == compare.revision
+                }
             }
         });
-        let ops = if succeeded { &txn.success } else { &txn.failure };
+        let ops = if succeeded {
+            &txn.success
+        } else {
+            &txn.failure
+        };
         for put in ops {
             self.put(put)?;
         }
@@ -1160,9 +1202,12 @@ fn decode_watch_create(message: &[u8]) -> Result<Option<WatchCreate>, String> {
         let mut create = WatchCreate::default();
         for (f, v) in read_fields(&inner)? {
             match (f, v) {
-                (1, Field::Bytes(b)) => create.key = String::from_utf8(b).map_err(|_| "watch key is not utf-8")?,
+                (1, Field::Bytes(b)) => {
+                    create.key = String::from_utf8(b).map_err(|_| "watch key is not utf-8")?
+                }
                 (2, Field::Bytes(b)) => {
-                    create.range_end = String::from_utf8(b).map_err(|_| "watch range end is not utf-8")?
+                    create.range_end =
+                        String::from_utf8(b).map_err(|_| "watch range end is not utf-8")?
                 }
                 (3, Field::Varint(v)) => create.start_revision = v,
                 (6, Field::Varint(v)) => create.prev_kv = v != 0,
@@ -1210,7 +1255,12 @@ fn encode_watch_response(response: &WatchResponse, prev_kv: bool) -> Vec<u8> {
         append_bytes(
             &mut ev,
             2,
-            &encode_kv_full(&event.key, &event.value, event.create_revision, event.mod_revision),
+            &encode_kv_full(
+                &event.key,
+                &event.value,
+                event.create_revision,
+                event.mod_revision,
+            ),
         );
         if prev_kv {
             if let Some((value, revision)) = &event.prev {
@@ -1254,7 +1304,9 @@ fn decode_watch_response(message: &[u8]) -> Result<WatchResponse, String> {
             (3, Field::Varint(v)) => response.created = v != 0,
             (4, Field::Varint(v)) => response.canceled = v != 0,
             (5, Field::Varint(v)) => response.compact_revision = v,
-            (6, Field::Bytes(b)) => response.cancel_reason = String::from_utf8_lossy(&b).into_owned(),
+            (6, Field::Bytes(b)) => {
+                response.cancel_reason = String::from_utf8_lossy(&b).into_owned()
+            }
             (11, Field::Bytes(ev)) => {
                 let mut deleted = false;
                 let mut kv = None;
@@ -1270,7 +1322,9 @@ fn decode_watch_response(message: &[u8]) -> Result<WatchResponse, String> {
                         _ => {}
                     }
                 }
-                let Some((key, value, create_revision, mod_revision)) = kv else { continue };
+                let Some((key, value, create_revision, mod_revision)) = kv else {
+                    continue;
+                };
                 response.events.push(WatchEvent {
                     deleted,
                     key,
@@ -1332,13 +1386,19 @@ async fn serve_watch(
     let (mut live, backlog, current, compacted) = {
         let db = db.lock().map_err(|e| e.to_string())?;
         let live = db.events.subscribe();
-        let oldest = db.history.front().map(|e| e.mod_revision).unwrap_or(db.revision + 1);
+        let oldest = db
+            .history
+            .front()
+            .map(|e| e.mod_revision)
+            .unwrap_or(db.revision + 1);
         let start = create.start_revision;
         let compacted = start > 0 && start < oldest && start <= db.revision;
         let backlog: Vec<WatchEvent> = if start > 0 && !compacted {
             db.history
                 .iter()
-                .filter(|e| e.mod_revision >= start && in_range(&e.key, &create.key, &create.range_end))
+                .filter(|e| {
+                    e.mod_revision >= start && in_range(&e.key, &create.key, &create.range_end)
+                })
                 .map(|e| (**e).clone())
                 .collect()
         } else {
@@ -1351,7 +1411,10 @@ async fn serve_watch(
         .map_err(|err| err.to_string())?;
     let send = |stream: &mut h2::SendStream<Bytes>, response: &WatchResponse| {
         stream
-            .send_data(Bytes::from(grpc_frame(&encode_watch_response(response, create.prev_kv))), false)
+            .send_data(
+                Bytes::from(grpc_frame(&encode_watch_response(response, create.prev_kv))),
+                false,
+            )
             .map_err(|err| err.to_string())
     };
     send(
@@ -1462,14 +1525,23 @@ impl WatchFeed {
         let thread = std::thread::Builder::new()
             .name("etcd-watch".into())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
                     Ok(runtime) => runtime,
                     Err(err) => {
                         eprintln!("[etcd] watch runtime: {err}");
                         return;
                     }
                 };
-                runtime.block_on(run_feed(target, prefix, start_revision, on_item, shutdown_rx));
+                runtime.block_on(run_feed(
+                    target,
+                    prefix,
+                    start_revision,
+                    on_item,
+                    shutdown_rx,
+                ));
             })
             .map_err(ApiError::message)?;
         Ok(Self {
@@ -1524,7 +1596,11 @@ async fn follow(
     on_item: &impl Fn(FeedItem),
 ) -> Result<(), String> {
     let conn = dial_any(target, endpoint).await?;
-    let mut send = conn.send.ready().await.map_err(|err| format!("ready: {err}"))?;
+    let mut send = conn
+        .send
+        .ready()
+        .await
+        .map_err(|err| format!("ready: {err}"))?;
     let request = http::Request::builder()
         .method("POST")
         .version(http::Version::HTTP_2)
@@ -1533,7 +1609,9 @@ async fn follow(
         .header("te", "trailers")
         .body(())
         .map_err(|err| err.to_string())?;
-    let (response, mut outbound) = send.send_request(request, false).map_err(|err| err.to_string())?;
+    let (response, mut outbound) = send
+        .send_request(request, false)
+        .map_err(|err| err.to_string())?;
     let create = WatchCreate {
         key: prefix.to_string(),
         range_end: prefix_end(prefix),
@@ -1541,7 +1619,10 @@ async fn follow(
         prev_kv: true,
     };
     outbound
-        .send_data(Bytes::from(grpc_frame(&encode_watch_create(&create))), false)
+        .send_data(
+            Bytes::from(grpc_frame(&encode_watch_create(&create))),
+            false,
+        )
         .map_err(|err| err.to_string())?;
     let response = tokio::time::timeout(CALL_TIMEOUT, response)
         .await
@@ -1651,7 +1732,11 @@ fn decode_txn(message: &[u8]) -> Result<Txn, String> {
                 let target = match (target, result) {
                     (1, 0) => CompareTarget::Create,
                     (2, 0) => CompareTarget::Mod,
-                    _ => return Err(format!("unsupported txn compare target={target} result={result}")),
+                    _ => {
+                        return Err(format!(
+                            "unsupported txn compare target={target} result={result}"
+                        ))
+                    }
                 };
                 txn.compares.push(Compare {
                     key: String::from_utf8(key).map_err(|_| "txn key is not utf-8".to_string())?,
@@ -1664,7 +1749,9 @@ fn decode_txn(message: &[u8]) -> Result<Txn, String> {
                 for (f, v) in read_fields(&bytes)? {
                     match (f, v) {
                         (2, Field::Bytes(b)) => put = Some(b),
-                        (_, Field::Bytes(_)) => return Err("only put requests are supported in txn".into()),
+                        (_, Field::Bytes(_)) => {
+                            return Err("only put requests are supported in txn".into())
+                        }
                         _ => {}
                     }
                 }
@@ -1778,7 +1865,9 @@ fn delete_key(message: &[u8]) -> Result<String, String> {
 fn revision_of(message: &[u8]) -> Result<u64, String> {
     for (field, value) in read_fields(message)? {
         if field == 1 {
-            let Field::Bytes(header) = value else { continue };
+            let Field::Bytes(header) = value else {
+                continue;
+            };
             for (inner, inner_value) in read_fields(&header)? {
                 if inner == 3 {
                     if let Field::Varint(revision) = inner_value {
@@ -1937,7 +2026,11 @@ pub(crate) fn ephemeral() -> Result<(Server, Client), ApiError> {
             .map(|duration| duration.as_nanos())
             .unwrap_or(0)
     ));
-    let server = Server::bind(&dir, "127.0.0.1:0".parse().expect("loopback"), Some(dir.clone()))?;
+    let server = Server::bind(
+        &dir,
+        "127.0.0.1:0".parse().expect("loopback"),
+        Some(dir.clone()),
+    )?;
     let client = server.local_client();
     Ok((server, client))
 }
@@ -1948,12 +2041,37 @@ mod tests {
 
     #[test]
     fn parse_endpoints_handles_schemes_and_ipv6() {
-        let eps = parse_endpoints("https://10.0.0.1:2379, http://[fd00::1]:2379,etcd-2:2379", false).unwrap();
+        let eps = parse_endpoints(
+            "https://10.0.0.1:2379, http://[fd00::1]:2379,etcd-2:2379",
+            false,
+        )
+        .unwrap();
         assert_eq!(eps.len(), 3);
-        assert_eq!(eps[0], Endpoint { host: "10.0.0.1".into(), port: 2379, tls: true });
-        assert_eq!(eps[1], Endpoint { host: "fd00::1".into(), port: 2379, tls: false });
+        assert_eq!(
+            eps[0],
+            Endpoint {
+                host: "10.0.0.1".into(),
+                port: 2379,
+                tls: true
+            }
+        );
+        assert_eq!(
+            eps[1],
+            Endpoint {
+                host: "fd00::1".into(),
+                port: 2379,
+                tls: false
+            }
+        );
         assert_eq!(eps[1].authority(), "[fd00::1]:2379");
-        assert_eq!(eps[2], Endpoint { host: "etcd-2".into(), port: 2379, tls: false });
+        assert_eq!(
+            eps[2],
+            Endpoint {
+                host: "etcd-2".into(),
+                port: 2379,
+                tls: false
+            }
+        );
         assert!(parse_endpoints("etcd-2:2379", true).unwrap()[0].tls);
         assert!(parse_endpoints("", false).is_err());
         assert!(parse_endpoints("10.0.0.1", false).is_err());
@@ -1970,7 +2088,10 @@ mod tests {
     fn client_fails_over_to_a_live_endpoint() {
         let (server, _local) = ephemeral().unwrap();
         // A port nothing listens on: bind then drop.
-        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let servers = format!("http://{dead},http://{}", server.addr());
         let client = Client::connect_target(Target::parse(&servers, None).unwrap()).unwrap();
         client.put("/k", b"v").unwrap();
@@ -1992,7 +2113,10 @@ mod tests {
             let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
             (cert.pem(), key.serialize_pem())
         };
-        let (server_pem, server_key) = leaf(vec!["127.0.0.1".into()], ExtendedKeyUsagePurpose::ServerAuth);
+        let (server_pem, server_key) = leaf(
+            vec!["127.0.0.1".into()],
+            ExtendedKeyUsagePurpose::ServerAuth,
+        );
         let (client_pem, client_key) = leaf(Vec::new(), ExtendedKeyUsagePurpose::ClientAuth);
         fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
         fs::write(dir.join("client.crt"), &client_pem).unwrap();
@@ -2017,15 +2141,22 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             runtime.block_on(async move {
                 let listener = TcpListener::from_std(listener).unwrap();
                 while let Ok((stream, _)) = listener.accept().await {
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
-                        let Ok(mut tls) = acceptor.accept(stream).await else { return };
+                        let Ok(mut tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
                         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
-                        let Ok(mut plain) = TcpStream::connect(upstream).await else { return };
+                        let Ok(mut plain) = TcpStream::connect(upstream).await else {
+                            return;
+                        };
                         let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
                     });
                 }
@@ -2067,7 +2198,10 @@ mod tests {
             start_revision: 42,
             prev_kv: true,
         };
-        assert_eq!(decode_watch_create(&encode_watch_create(&create)).unwrap(), Some(create));
+        assert_eq!(
+            decode_watch_create(&encode_watch_create(&create)).unwrap(),
+            Some(create)
+        );
         // WatchRequest.cancel_request (field 2) is not a create.
         let mut cancel = Vec::new();
         append_bytes(&mut cancel, 2, &[]);
@@ -2118,7 +2252,10 @@ mod tests {
         target: Target,
         prefix: &str,
         start: u64,
-    ) -> (WatchFeed, std::sync::Arc<std::sync::Mutex<Vec<Option<WatchEvent>>>>) {
+    ) -> (
+        WatchFeed,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<WatchEvent>>>>,
+    ) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = seen.clone();
         let feed = WatchFeed::start(target, prefix, start, move |item| {
@@ -2134,7 +2271,10 @@ mod tests {
     fn wait_for<T>(seen: &std::sync::Mutex<Vec<T>>, count: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while seen.lock().unwrap().len() < count {
-            assert!(std::time::Instant::now() < deadline, "timed out waiting for {count} feed items");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {count} feed items"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -2155,12 +2295,19 @@ mod tests {
         assert_eq!(events[1].value, b"2");
         assert_ne!(events[1].create_revision, events[1].mod_revision);
         assert!(events[2].deleted);
-        assert_eq!(events[2].prev, Some((b"2".to_vec(), events[1].mod_revision)));
+        assert_eq!(
+            events[2].prev,
+            Some((b"2".to_vec(), events[1].mod_revision))
+        );
     }
 
     #[test]
     fn feed_reports_a_gap_when_history_is_gone_and_keeps_following() {
-        let dir = std::env::temp_dir().join(format!("etcd-gap-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "etcd-gap-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         {
             let server = Server::start(&dir).unwrap();
@@ -2179,7 +2326,13 @@ mod tests {
         loop {
             client.put("/w/b", b"3").unwrap();
             std::thread::sleep(Duration::from_millis(100));
-            if seen.lock().unwrap().iter().flatten().any(|e| e.key == "/w/b") {
+            if seen
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|e| e.key == "/w/b")
+            {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "feed did not resume");
@@ -2193,7 +2346,11 @@ mod tests {
         let txn = decode_txn(&encode_txn_put("/k", b"v", Expect::ModRevision(7))).unwrap();
         assert_eq!(
             txn.compares,
-            vec![Compare { key: "/k".into(), target: CompareTarget::Mod, revision: 7 }]
+            vec![Compare {
+                key: "/k".into(),
+                target: CompareTarget::Mod,
+                revision: 7
+            }]
         );
         assert_eq!(txn.success, vec![encode_put("/k", b"v")]);
         let absent = decode_txn(&encode_txn_put("/k", b"v", Expect::Absent)).unwrap();
@@ -2202,14 +2359,27 @@ mod tests {
 
         for remote in [false, true] {
             let (server, local) = ephemeral().unwrap();
-            let client = if remote { Client::connect(server.addr()).unwrap() } else { local };
-            let created = client.put_if("/k", b"1", Expect::Absent).unwrap().expect("absent");
+            let client = if remote {
+                Client::connect(server.addr()).unwrap()
+            } else {
+                local
+            };
+            let created = client
+                .put_if("/k", b"1", Expect::Absent)
+                .unwrap()
+                .expect("absent");
             assert_eq!(client.put_if("/k", b"x", Expect::Absent).unwrap(), None);
             let updated = client
                 .put_if("/k", b"2", Expect::ModRevision(created))
                 .unwrap()
                 .expect("current revision");
-            assert_eq!(client.put_if("/k", b"3", Expect::ModRevision(created)).unwrap(), None, "stale");
+            assert_eq!(
+                client
+                    .put_if("/k", b"3", Expect::ModRevision(created))
+                    .unwrap(),
+                None,
+                "stale"
+            );
             let found = client.range_exact("/k").unwrap().unwrap();
             assert_eq!((found.value, found.mod_revision), (b"2".to_vec(), updated));
         }
@@ -2272,7 +2442,9 @@ mod tests {
         let kv = encode_kv("/obj", b"{}", 7);
         let fields = read_fields(&kv).unwrap();
         assert!(fields.iter().any(|(f, _)| *f == 1));
-        assert!(fields.iter().any(|(f, v)| matches!((f, v), (3, Field::Varint(7)))));
+        assert!(fields
+            .iter()
+            .any(|(f, v)| matches!((f, v), (3, Field::Varint(7)))));
         assert!(fields
             .iter()
             .any(|(f, v)| matches!((f, v), (5, Field::Bytes(b)) if b == b"{}")));

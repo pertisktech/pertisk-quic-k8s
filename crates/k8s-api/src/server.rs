@@ -8,7 +8,7 @@ use bytes::Bytes;
 use h3::server::RequestResolver;
 use h3_quinn::quinn::{self, crypto::rustls::QuicServerConfig};
 use rustls::pki_types::CertificateDer;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{watch, Semaphore};
 
 use crate::client::{install_crypto, load_certs, load_key};
 use crate::exec::{self, PROTOCOL_HEADER};
@@ -84,96 +84,100 @@ pub fn spawn_background_with_tcp(
 ) -> Result<ServerHandle, ApiError> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let thread = std::thread::spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                let _ = ready_tx.send(Err(ApiError::message(err)));
-                return;
-            }
-        };
-        let etcd_dir = config.etcd_dir.clone();
-        let role = config.role.clone();
-        let pod_dir = config.pod_dir.clone();
-        let ca_pem = config.client_ca_pem.clone();
-        let ca_key_pem = config.ca_key_pem.clone();
-        let shutdown_for_service = shutdown_rx.clone();
-        // rustls picks by server order, so h2 must come first or every client
-        // offering both lands on HTTP/1.1. WebSocket exec clients (kube-rs,
-        // client-go) only offer http/1.1 and still get the Upgrade path.
-        let tcp_tls = if allow_tcp {
-            match tls_server_config(&config, vec![b"h2".to_vec(), b"http/1.1".to_vec()]) {
-                Ok(tls) => Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))),
+    let thread =
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(ApiError::message(err)));
+                    return;
+                }
+            };
+            let etcd_dir = config.etcd_dir.clone();
+            let role = config.role.clone();
+            let pod_dir = config.pod_dir.clone();
+            let ca_pem = config.client_ca_pem.clone();
+            let ca_key_pem = config.ca_key_pem.clone();
+            let shutdown_for_service = shutdown_rx.clone();
+            // rustls picks by server order, so h2 must come first or every client
+            // offering both lands on HTTP/1.1. WebSocket exec clients (kube-rs,
+            // client-go) only offer http/1.1 and still get the Upgrade path.
+            let tcp_tls = if allow_tcp {
+                match tls_server_config(&config, vec![b"h2".to_vec(), b"http/1.1".to_vec()]) {
+                    Ok(tls) => Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))),
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let bound = runtime.block_on(bind(config));
+            let endpoint = match bound {
+                Ok(endpoint) => endpoint,
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
                     return;
                 }
-            }
-        } else {
-            None
-        };
-        let bound = runtime.block_on(bind(config));
-        let endpoint = match bound {
-            Ok(endpoint) => endpoint,
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-                return;
-            }
-        };
-        let addr = match endpoint.local_addr() {
-            Ok(addr) => addr,
-            Err(err) => {
-                let _ = ready_tx.send(Err(ApiError::message(err)));
-                return;
-            }
-        };
-        let tcp_listener = if tcp_tls.is_some() {
-            match runtime.block_on(tokio::net::TcpListener::bind(addr)) {
-                Ok(listener) => Some(listener),
+            };
+            let addr = match endpoint.local_addr() {
+                Ok(addr) => addr,
                 Err(err) => {
-                    let _ = ready_tx.send(Err(ApiError::message(format!("tcp bind {addr}: {err}"))));
+                    let _ = ready_tx.send(Err(ApiError::message(err)));
                     return;
                 }
-            }
-        } else {
-            None
-        };
-        let store = if let Ok(raw) = std::env::var("PERTISK_ETCD_SERVERS") {
-            external_store(&raw)
-        } else {
-            match etcd_dir {
-                Some(dir) => Store::open(&dir),
-                None => Store::ephemeral(),
-            }
-        };
-        let store = match store {
-            Ok(store) => store,
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-                return;
-            }
-        };
-        crate::authz::seed_bootstrap_roles(&store);
-        crate::authz::seed_extension_apiserver_authentication(&store, &ca_pem);
-        let etcd_addr = store.etcd_addr();
-        let _ = ready_tx.send(Ok((addr, etcd_addr)));
-        let sa_signer = ca_key_pem.as_deref().map(crate::sa_token::Signer::from_ca_key);
-        let service = Arc::new(Service {
-            store,
-            role,
-            logs: Mutex::new(HashMap::new()),
-            exec_sessions: Mutex::new(HashMap::new()),
-            next_exec: AtomicU64::new(1),
-            pod_dir,
-            ca_pem,
-            ca_key_pem,
-            sa_signer,
-            shutdown: shutdown_for_service,
-        });
-        runtime.block_on(async move {
+            };
+            let tcp_listener = if tcp_tls.is_some() {
+                match runtime.block_on(tokio::net::TcpListener::bind(addr)) {
+                    Ok(listener) => Some(listener),
+                    Err(err) => {
+                        let _ = ready_tx
+                            .send(Err(ApiError::message(format!("tcp bind {addr}: {err}"))));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let store = if let Ok(raw) = std::env::var("PERTISK_ETCD_SERVERS") {
+                external_store(&raw)
+            } else {
+                match etcd_dir {
+                    Some(dir) => Store::open(&dir),
+                    None => Store::ephemeral(),
+                }
+            };
+            let store = match store {
+                Ok(store) => store,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            crate::authz::seed_bootstrap_roles(&store);
+            crate::authz::seed_extension_apiserver_authentication(&store, &ca_pem);
+            let etcd_addr = store.etcd_addr();
+            let _ = ready_tx.send(Ok((addr, etcd_addr)));
+            let sa_signer = ca_key_pem
+                .as_deref()
+                .map(crate::sa_token::Signer::from_ca_key);
+            let service = Arc::new(Service {
+                store,
+                role,
+                logs: Mutex::new(HashMap::new()),
+                exec_sessions: Mutex::new(HashMap::new()),
+                next_exec: AtomicU64::new(1),
+                pod_dir,
+                ca_pem,
+                ca_key_pem,
+                sa_signer,
+                shutdown: shutdown_for_service,
+            });
+            runtime.block_on(async move {
             if let (Some(listener), Some(acceptor)) = (tcp_listener, tcp_tls) {
                 let tcp_service = service.clone();
                 let tcp_shutdown = shutdown_rx.clone();
@@ -252,10 +256,8 @@ pub fn spawn_background_with_tcp(
             }
             accept_loop(endpoint, shutdown_rx, service).await;
         });
-    });
-    let (addr, etcd_addr) = ready_rx
-        .recv()
-        .map_err(|err| ApiError::message(err))??;
+        });
+    let (addr, etcd_addr) = ready_rx.recv().map_err(|err| ApiError::message(err))??;
     Ok(ServerHandle {
         addr,
         etcd_addr,
@@ -316,7 +318,9 @@ fn tls_server_config(
     Ok(tls)
 }
 
-fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn::Endpoint, ApiError>> {
+fn bind(
+    config: ServerConfig,
+) -> impl std::future::Future<Output = Result<quinn::Endpoint, ApiError>> {
     async move {
         let tls = tls_server_config(&config, vec![b"h3".to_vec()])?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
@@ -352,8 +356,10 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
             Some(ca_key) => {
                 let cid_key = ResetKey::derive(b"connection id", ca_key);
                 let cid_key = u64::from_le_bytes(cid_key.0[..8].try_into().expect("8 bytes"));
-                let mut endpoint =
-                    quinn::EndpointConfig::new(Arc::new(ResetKey::derive(b"stateless reset", ca_key)));
+                let mut endpoint = quinn::EndpointConfig::new(Arc::new(ResetKey::derive(
+                    b"stateless reset",
+                    ca_key,
+                )));
                 // A server only resets connection IDs its own generator would
                 // have issued, so the generator's key is shared as well.
                 endpoint.cid_generator(move || {
@@ -386,7 +392,8 @@ impl ResetKey {
 
     fn mac(&self, data: &[u8]) -> hmac::Hmac<sha2::Sha256> {
         use hmac::Mac;
-        let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");
+        let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.0)
+            .expect("HMAC takes any key length");
         mac.update(data);
         mac
     }
@@ -404,7 +411,9 @@ impl quinn::crypto::HmacKey for ResetKey {
 
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
         use hmac::Mac;
-        self.mac(data).verify_slice(signature).map_err(|_| quinn::crypto::CryptoError)
+        self.mac(data)
+            .verify_slice(signature)
+            .map_err(|_| quinn::crypto::CryptoError)
     }
 }
 
@@ -499,7 +508,10 @@ async fn handle_resolver<C>(
 where
     C: h3::quic::Connection<Bytes>,
 {
-    let (request, mut stream) = resolver.resolve_request().await.map_err(ApiError::message)?;
+    let (request, mut stream) = resolver
+        .resolve_request()
+        .await
+        .map_err(ApiError::message)?;
     let mut body = Vec::new();
     while let Some(mut chunk) = stream.recv_data().await.map_err(ApiError::message)? {
         use bytes::Buf;
@@ -585,7 +597,9 @@ where
             )
             .await
         }
-        Dispatch::LogFollow { path, query } => serve_log_follow::<C>(service, stream, &path, &query).await,
+        Dispatch::LogFollow { path, query } => {
+            serve_log_follow::<C>(service, stream, &path, &query).await
+        }
     }
 }
 
@@ -731,11 +745,17 @@ async fn dispatch(
     body: &[u8],
 ) -> Dispatch {
     if let ExecRole::Terminate = &service.role {
-        let user = cert_user.as_ref().map(|user| (user.username.clone(), user.groups.clone()));
+        let user = cert_user
+            .as_ref()
+            .map(|user| (user.username.clone(), user.groups.clone()));
         if let Some((status, content_type, body)) =
             crate::kubelet_node::handle(method, path, user, bearer(authorization)).await
         {
-            return Dispatch::Bytes { status, content_type, body };
+            return Dispatch::Bytes {
+                status,
+                content_type,
+                body,
+            };
         }
     }
     if method == "POST" && path == "/api/v1/bootstrap/kubelet" {
@@ -780,10 +800,19 @@ async fn dispatch(
     }
     let user = match (user, impersonation.requested()) {
         (Some(real), true) => {
-            match crate::authz::impersonate(&service.store, &real.username, &real.groups, impersonation) {
+            match crate::authz::impersonate(
+                &service.store,
+                &real.username,
+                &real.groups,
+                impersonation,
+            ) {
                 Ok((username, groups)) => Some(User { username, groups }),
                 Err((status, body)) => {
-                    return Dispatch::Bytes { status, content_type: "application/json", body };
+                    return Dispatch::Bytes {
+                        status,
+                        content_type: "application/json",
+                        body,
+                    };
                 }
             }
         }
@@ -846,13 +875,29 @@ async fn dispatch(
         let check_groups: Vec<String> = req
             .pointer("/spec/groups")
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
             .or_else(|| user.as_ref().map(|u| u.groups.clone()))
             .unwrap_or_default();
         let allowed = if let Some(attributes) = req.pointer("/spec/resourceAttributes") {
             crate::authz::review_allows(&service.store, &check_user, &check_groups, attributes)
-        } else if let Some(url) = req.pointer("/spec/nonResourceAttributes/path").and_then(|v| v.as_str()) {
-            crate::authz::authorize(&service.store, &check_user, &check_groups, "GET", url, "", &[]).is_ok()
+        } else if let Some(url) = req
+            .pointer("/spec/nonResourceAttributes/path")
+            .and_then(|v| v.as_str())
+        {
+            crate::authz::authorize(
+                &service.store,
+                &check_user,
+                &check_groups,
+                "GET",
+                url,
+                "",
+                &[],
+            )
+            .is_ok()
         } else {
             false
         };
@@ -954,7 +999,10 @@ async fn dispatch(
         return Dispatch::Watch {
             path: path.to_string(),
             query: query.to_string(),
-            owner: user.as_ref().map(|u| u.username.clone()).unwrap_or_default(),
+            owner: user
+                .as_ref()
+                .map(|u| u.username.clone())
+                .unwrap_or_default(),
             node,
             partial_meta: wants_partial_object_metadata(accept),
             drop_managed_fields: wants_drop_managed_fields(accept),
@@ -964,7 +1012,10 @@ async fn dispatch(
         && matches!(exec::pod_action(path), Some((_, _, exec::PodAction::Log)))
         && exec::query_flag(query, "follow")
     {
-        return Dispatch::LogFollow { path: path.to_string(), query: query.to_string() };
+        return Dispatch::LogFollow {
+            path: path.to_string(),
+            query: query.to_string(),
+        };
     }
     let (status, content_type, payload) = if exec::pod_action(path).is_some() {
         handle_pod(service, method, path, query, protocol, body).await
@@ -976,7 +1027,8 @@ async fn dispatch(
             format!("{path}?{query}")
         };
         let (status, mut payload) = crate::store::with_request_context(
-            user.as_ref().map(|u| (u.username.as_str(), u.groups.as_slice())),
+            user.as_ref()
+                .map(|u| (u.username.as_str(), u.groups.as_slice())),
             content_type,
             || service.store.handle(method, &store_path, body),
         );
@@ -1060,9 +1112,13 @@ async fn serve_h2_connection(
     tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     cert_user: Option<User>,
 ) -> Result<(), ApiError> {
-    let mut conn = h2::server::handshake(tls).await.map_err(ApiError::message)?;
+    let mut conn = h2::server::handshake(tls)
+        .await
+        .map_err(ApiError::message)?;
     while let Some(next) = conn.accept().await {
-        let Ok((request, mut respond)) = next else { break };
+        let Ok((request, mut respond)) = next else {
+            break;
+        };
         let service = service.clone();
         let cert_user = cert_user.clone();
         tokio::spawn(async move {
@@ -1091,7 +1147,11 @@ async fn serve_h2_connection(
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let impersonation = impersonation_headers(request.headers());
-            let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
+            let target = if query.is_empty() {
+                path.clone()
+            } else {
+                format!("{path}?{query}")
+            };
             let mut body_stream = request.into_body();
             let mut body = Vec::new();
             while let Some(Ok(chunk)) = body_stream.data().await {
@@ -1119,41 +1179,57 @@ async fn serve_h2_connection(
             )
             .await;
             let dispatched = match dispatched {
-                Dispatch::LogFollow { path, query } => match start_log_follow(service.clone(), &path, &query).await {
-                    FollowStart::Reply(status, content_type, body) => Dispatch::Bytes { status, content_type, body },
-                    FollowStart::Stream(mut chunks) => {
-                        let Ok(resp) = http::Response::builder()
-                            .status(200)
-                            .header("content-type", "text/plain")
-                            .body(()) else { return };
-                        let Ok(mut send) = respond.send_response(resp, false) else { return };
-                        while let Some(chunk) = chunks.recv().await {
-                            let sent = if chunk.is_empty() {
-                                send.send_data(Bytes::new(), false).is_ok()
-                            } else {
-                                h2_send(&mut send, chunk).await
-                            };
-                            if !sent {
+                Dispatch::LogFollow { path, query } => {
+                    match start_log_follow(service.clone(), &path, &query).await {
+                        FollowStart::Reply(status, content_type, body) => Dispatch::Bytes {
+                            status,
+                            content_type,
+                            body,
+                        },
+                        FollowStart::Stream(mut chunks) => {
+                            let Ok(resp) = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .body(())
+                            else {
                                 return;
+                            };
+                            let Ok(mut send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            while let Some(chunk) = chunks.recv().await {
+                                let sent = if chunk.is_empty() {
+                                    send.send_data(Bytes::new(), false).is_ok()
+                                } else {
+                                    h2_send(&mut send, chunk).await
+                                };
+                                if !sent {
+                                    return;
+                                }
                             }
+                            let _ = send.send_data(Bytes::new(), true);
+                            return;
                         }
-                        let _ = send.send_data(Bytes::new(), true);
-                        return;
                     }
-                },
+                }
                 other => other,
             };
             match dispatched {
                 Dispatch::LogFollow { .. } => unreachable!("answered above"),
-                Dispatch::Bytes { status, content_type, body } => {
+                Dispatch::Bytes {
+                    status,
+                    content_type,
+                    body,
+                } => {
                     let Ok(resp) = http::Response::builder()
                         .status(status)
                         .header("content-type", content_type)
-                        .body(()) else { return };
+                        .body(())
+                    else {
+                        return;
+                    };
                     if let Ok(mut send) = respond.send_response(resp, body.is_empty()) {
-                        if !body.is_empty()
-                            && h2_send(&mut send, Bytes::from(body)).await
-                        {
+                        if !body.is_empty() && h2_send(&mut send, Bytes::from(body)).await {
                             let _ = send.send_data(Bytes::new(), true);
                         }
                     }
@@ -1168,35 +1244,45 @@ async fn serve_h2_connection(
                 } => {
                     let replay = watch_replay_current_objects(&query);
                     let selectors = crate::store::Selectors::from_query(&query);
-                    let (initial, list_rv, kind, api_version, mut updates) =
-                        match service.store.open_watch_with_items(&path, replay, &owner, "") {
-                            Ok(opened) => opened,
-                            Err((code, payload)) => {
-                                let mut builder = http::Response::builder()
-                                    .status(code)
-                                    .header("content-type", "application/json");
-                                if code == 503 {
-                                    builder = builder.header("retry-after", "5");
-                                }
-                                let Ok(resp) = builder.body(()) else { return };
-                                if let Ok(mut send) = respond.send_response(resp, payload.is_empty()) {
-                                    if !payload.is_empty() {
-                                        let _ = send.send_data(Bytes::from(payload), true);
-                                    }
-                                }
-                                return;
+                    let (initial, list_rv, kind, api_version, mut updates) = match service
+                        .store
+                        .open_watch_with_items(&path, replay, &owner, "")
+                    {
+                        Ok(opened) => opened,
+                        Err((code, payload)) => {
+                            let mut builder = http::Response::builder()
+                                .status(code)
+                                .header("content-type", "application/json");
+                            if code == 503 {
+                                builder = builder.header("retry-after", "5");
                             }
-                        };
+                            let Ok(resp) = builder.body(()) else { return };
+                            if let Ok(mut send) = respond.send_response(resp, payload.is_empty()) {
+                                if !payload.is_empty() {
+                                    let _ = send.send_data(Bytes::from(payload), true);
+                                }
+                            }
+                            return;
+                        }
+                    };
                     let Ok(resp) = http::Response::builder()
                         .status(200)
                         .header("content-type", "application/json")
-                        .body(()) else { return };
-                    let Ok(mut send) = respond.send_response(resp, false) else { return };
+                        .body(())
+                    else {
+                        return;
+                    };
+                    let Ok(mut send) = respond.send_response(resp, false) else {
+                        return;
+                    };
                     let sample = initial.first().cloned();
                     let mut max_rv = list_rv;
                     if replay {
                         for item in initial {
-                            if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
+                            if node
+                                .as_deref()
+                                .is_some_and(|n| !crate::authz::node_sees(&item, n))
+                            {
                                 continue;
                             }
                             if !selectors.matches(&item) {
@@ -1226,15 +1312,15 @@ async fn serve_h2_connection(
                             api_version,
                             true,
                         );
-                        if !h2_send(&mut send, Bytes::from(watch_line("BOOKMARK", &bookmark))).await {
+                        if !h2_send(&mut send, Bytes::from(watch_line("BOOKMARK", &bookmark))).await
+                        {
                             return;
                         }
                     }
                     let mut shutdown = service.shutdown.clone();
                     let deadline = tokio::time::sleep(watch_timeout(&query));
                     tokio::pin!(deadline);
-                    let mut keepalive =
-                        tokio::time::interval(std::time::Duration::from_secs(10));
+                    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(10));
                     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     let _ = keepalive.tick().await;
                     loop {
@@ -1307,11 +1393,8 @@ async fn h2_send(send: &mut h2::SendStream<Bytes>, mut data: Bytes) -> bool {
     const STALL: std::time::Duration = std::time::Duration::from_secs(30);
     while !data.is_empty() {
         send.reserve_capacity(data.len());
-        let granted = tokio::time::timeout(
-            STALL,
-            std::future::poll_fn(|cx| send.poll_capacity(cx)),
-        )
-        .await;
+        let granted =
+            tokio::time::timeout(STALL, std::future::poll_fn(|cx| send.poll_capacity(cx))).await;
         let n = match granted {
             Ok(Some(Ok(n))) => n,
             _ => {
@@ -1341,197 +1424,225 @@ async fn serve_h1_connection(
     // Bound idle reads so half-open peers cannot pin tasks forever.
     let read_timeout = std::time::Duration::from_secs(90);
     for _ in 0..128 {
-    let mut reader = BufReader::new(&mut tls);
-    let mut request_line = String::new();
-    match tokio::time::timeout(read_timeout, reader.read_line(&mut request_line)).await {
-        Ok(Ok(0)) | Err(_) => return Ok(()),
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => return Err(ApiError::message(err)),
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let raw_target = parts.next().unwrap_or("/").to_string();
-    let (path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (raw_target.clone(), String::new()),
-    };
-    let mut content_length = 0usize;
-    let mut authorization = None;
-    let mut protocol = None;
-    let mut accept = None;
-    let mut request_content_type = None;
-    let mut connection_close = false;
-    let mut headers: Vec<(String, String)> = Vec::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await.map_err(ApiError::message)? == 0 {
-            break;
+        let mut reader = BufReader::new(&mut tls);
+        let mut request_line = String::new();
+        match tokio::time::timeout(read_timeout, reader.read_line(&mut request_line)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(ApiError::message(err)),
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let k = k.trim().to_string();
-            let v = v.trim().to_string();
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.parse().unwrap_or(0).min(4 * 1024 * 1024);
-            } else if k.eq_ignore_ascii_case("authorization") {
-                authorization = Some(v.clone());
-            } else if k.eq_ignore_ascii_case(PROTOCOL_HEADER) {
-                protocol = Some(v.clone());
-            } else if k.eq_ignore_ascii_case("accept") {
-                accept = Some(v.clone());
-            } else if k.eq_ignore_ascii_case("content-type") {
-                request_content_type = Some(v.clone());
-            } else if k.eq_ignore_ascii_case("connection") {
-                if v.eq_ignore_ascii_case("close") {
-                    connection_close = true;
-                }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let raw_target = parts.next().unwrap_or("/").to_string();
+        let (path, query) = match raw_target.split_once('?') {
+            Some((p, q)) => (p.to_string(), q.to_string()),
+            None => (raw_target.clone(), String::new()),
+        };
+        let mut content_length = 0usize;
+        let mut authorization = None;
+        let mut protocol = None;
+        let mut accept = None;
+        let mut request_content_type = None;
+        let mut connection_close = false;
+        let mut headers: Vec<(String, String)> = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader
+                .read_line(&mut line)
+                .await
+                .map_err(ApiError::message)?
+                == 0
+            {
+                break;
             }
-            headers.push((k, v));
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.parse().unwrap_or(0).min(4 * 1024 * 1024);
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    authorization = Some(v.clone());
+                } else if k.eq_ignore_ascii_case(PROTOCOL_HEADER) {
+                    protocol = Some(v.clone());
+                } else if k.eq_ignore_ascii_case("accept") {
+                    accept = Some(v.clone());
+                } else if k.eq_ignore_ascii_case("content-type") {
+                    request_content_type = Some(v.clone());
+                } else if k.eq_ignore_ascii_case("connection") {
+                    if v.eq_ignore_ascii_case("close") {
+                        connection_close = true;
+                    }
+                }
+                headers.push((k, v));
+            }
         }
-    }
-    let lower_path = path.to_ascii_lowercase();
-    let is_exec = lower_path.ends_with("/exec") || lower_path.ends_with("/attach");
-    if is_exec && crate::gateway_ws::is_websocket_upgrade(&headers) {
-        let key = crate::gateway_ws::header_value(&headers, "sec-websocket-key")
-            .ok_or_else(|| ApiError::message("missing Sec-WebSocket-Key"))?
-            .to_string();
-        let protocols = crate::gateway_ws::header_value(&headers, "sec-websocket-protocol")
-            .unwrap_or("")
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        drop(reader);
-        let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
-        eprintln!("[HTTP/1.1 TCP] WS exec {raw_target} user={who}");
-        if let Err((status, body)) =
-            authorize_exec_upgrade(&service, cert_user.as_ref(), authorization.as_deref(), &path, &query)
-        {
-            let header = format!(
+        let lower_path = path.to_ascii_lowercase();
+        let is_exec = lower_path.ends_with("/exec") || lower_path.ends_with("/attach");
+        if is_exec && crate::gateway_ws::is_websocket_upgrade(&headers) {
+            let key = crate::gateway_ws::header_value(&headers, "sec-websocket-key")
+                .ok_or_else(|| ApiError::message("missing Sec-WebSocket-Key"))?
+                .to_string();
+            let protocols = crate::gateway_ws::header_value(&headers, "sec-websocket-protocol")
+                .unwrap_or("")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            drop(reader);
+            let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
+            eprintln!("[HTTP/1.1 TCP] WS exec {raw_target} user={who}");
+            if let Err((status, body)) = authorize_exec_upgrade(
+                &service,
+                cert_user.as_ref(),
+                authorization.as_deref(),
+                &path,
+                &query,
+            ) {
+                let header = format!(
                 "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 if status == 401 { "Unauthorized" } else { "Forbidden" },
                 body.len()
             );
-            tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
-            tls.write_all(&body).await.map_err(ApiError::message)?;
-            tls.flush().await.map_err(ApiError::message)?;
-            return Ok(());
-        }
-        // Drive the channel protocol in-process (no loopback QUIC / admin.conf).
-        let svc = service.clone();
-        return crate::gateway_ws::handle_exec_websocket_with_exchange(
-            move |method, full, body| {
-                let svc = svc.clone();
-                async move {
-                    let (p, q) = full.split_once('?').unwrap_or((full.as_str(), ""));
-                    let (status, _ct, resp) = handle_pod(
-                        &svc,
-                        &method,
-                        p,
-                        q,
-                        Some(exec::native_protocol()),
-                        &body,
-                    )
-                    .await;
-                    Ok((status, resp))
-                }
-            },
-            tls,
-            &path,
-            &query,
-            &key,
-            &protocols,
-        )
-        .await;
-    }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).await.map_err(ApiError::message)?;
-    }
-    // Drop BufReader so we can write on `tls` and loop for the next request.
-    drop(reader);
-    let impersonation = crate::authz::Impersonation::from_headers(
-        headers.iter().map(|(key, value)| (key.as_str(), value.as_str())),
-    );
-    let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
-    // Match QUIC/H2: never log watch= lines (TLS-secret watch reconnect storms).
-    if !query.contains("watch=") && should_log_access(&method) {
-        eprintln!("[HTTP/1.1 TCP] {method} {raw_target} user={who}");
-    }
-    let dispatched = dispatch(
-        &service,
-        cert_user.clone(),
-        &method,
-        &path,
-        &query,
-        authorization.as_deref(),
-        &impersonation,
-        protocol.as_deref(),
-        accept.as_deref(),
-        request_content_type.as_deref(),
-        &body,
-    )
-    .await;
-    let dispatched = match dispatched {
-        Dispatch::LogFollow { path, query } => match start_log_follow(service.clone(), &path, &query).await {
-            FollowStart::Reply(status, content_type, body) => Dispatch::Bytes { status, content_type, body },
-            FollowStart::Stream(mut chunks) => {
-                let header = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
-                tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
+                tls.write_all(header.as_bytes())
+                    .await
+                    .map_err(ApiError::message)?;
+                tls.write_all(&body).await.map_err(ApiError::message)?;
                 tls.flush().await.map_err(ApiError::message)?;
-                // HTTP/1.1 has no empty chunk, so keepalives are skipped here.
-                while let Some(chunk) = chunks.recv().await {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let mut framed = format!("{:x}\r\n", chunk.len()).into_bytes();
-                    framed.extend_from_slice(&chunk);
-                    framed.extend_from_slice(b"\r\n");
-                    tls.write_all(&framed).await.map_err(ApiError::message)?;
-                    tls.flush().await.map_err(ApiError::message)?;
-                }
-                tls.write_all(b"0\r\n\r\n").await.map_err(ApiError::message)?;
-                let _ = tls.flush().await;
                 return Ok(());
             }
-        },
-        other => other,
-    };
-    match dispatched {
-        Dispatch::LogFollow { .. } => unreachable!("answered above"),
-        Dispatch::Bytes { status, content_type, body } => {
-            let conn = if connection_close {
-                "close"
-            } else {
-                "keep-alive"
-            };
-            let header = format!(
+            // Drive the channel protocol in-process (no loopback QUIC / admin.conf).
+            let svc = service.clone();
+            return crate::gateway_ws::handle_exec_websocket_with_exchange(
+                move |method, full, body| {
+                    let svc = svc.clone();
+                    async move {
+                        let (p, q) = full.split_once('?').unwrap_or((full.as_str(), ""));
+                        let (status, _ct, resp) =
+                            handle_pod(&svc, &method, p, q, Some(exec::native_protocol()), &body)
+                                .await;
+                        Ok((status, resp))
+                    }
+                },
+                tls,
+                &path,
+                &query,
+                &key,
+                &protocols,
+            )
+            .await;
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader
+                .read_exact(&mut body)
+                .await
+                .map_err(ApiError::message)?;
+        }
+        // Drop BufReader so we can write on `tls` and loop for the next request.
+        drop(reader);
+        let impersonation = crate::authz::Impersonation::from_headers(
+            headers
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+        let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
+        // Match QUIC/H2: never log watch= lines (TLS-secret watch reconnect storms).
+        if !query.contains("watch=") && should_log_access(&method) {
+            eprintln!("[HTTP/1.1 TCP] {method} {raw_target} user={who}");
+        }
+        let dispatched = dispatch(
+            &service,
+            cert_user.clone(),
+            &method,
+            &path,
+            &query,
+            authorization.as_deref(),
+            &impersonation,
+            protocol.as_deref(),
+            accept.as_deref(),
+            request_content_type.as_deref(),
+            &body,
+        )
+        .await;
+        let dispatched = match dispatched {
+            Dispatch::LogFollow { path, query } => {
+                match start_log_follow(service.clone(), &path, &query).await {
+                    FollowStart::Reply(status, content_type, body) => Dispatch::Bytes {
+                        status,
+                        content_type,
+                        body,
+                    },
+                    FollowStart::Stream(mut chunks) => {
+                        let header = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                        tls.write_all(header.as_bytes())
+                            .await
+                            .map_err(ApiError::message)?;
+                        tls.flush().await.map_err(ApiError::message)?;
+                        // HTTP/1.1 has no empty chunk, so keepalives are skipped here.
+                        while let Some(chunk) = chunks.recv().await {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            let mut framed = format!("{:x}\r\n", chunk.len()).into_bytes();
+                            framed.extend_from_slice(&chunk);
+                            framed.extend_from_slice(b"\r\n");
+                            tls.write_all(&framed).await.map_err(ApiError::message)?;
+                            tls.flush().await.map_err(ApiError::message)?;
+                        }
+                        tls.write_all(b"0\r\n\r\n")
+                            .await
+                            .map_err(ApiError::message)?;
+                        let _ = tls.flush().await;
+                        return Ok(());
+                    }
+                }
+            }
+            other => other,
+        };
+        match dispatched {
+            Dispatch::LogFollow { .. } => unreachable!("answered above"),
+            Dispatch::Bytes {
+                status,
+                content_type,
+                body,
+            } => {
+                let conn = if connection_close {
+                    "close"
+                } else {
+                    "keep-alive"
+                };
+                let header = format!(
                 "HTTP/1.1 {status} OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: {conn}\r\n\r\n",
                 body.len()
             );
-            tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
-            tls.write_all(&body).await.map_err(ApiError::message)?;
-            tls.flush().await.map_err(ApiError::message)?;
-            if connection_close {
-                return Ok(());
+                tls.write_all(header.as_bytes())
+                    .await
+                    .map_err(ApiError::message)?;
+                tls.write_all(&body).await.map_err(ApiError::message)?;
+                tls.flush().await.map_err(ApiError::message)?;
+                if connection_close {
+                    return Ok(());
+                }
+                continue;
             }
-            continue;
-        }
-        Dispatch::Watch {
-            path,
-            query,
-            owner,
-            node,
-            partial_meta,
-            drop_managed_fields,
-        } => {
-            let replay = watch_replay_current_objects(&query);
-            let selectors = crate::store::Selectors::from_query(&query);
-            let (initial, list_rv, kind, api_version, mut updates) =
-                match service.store.open_watch_with_items(&path, replay, &owner, "") {
+            Dispatch::Watch {
+                path,
+                query,
+                owner,
+                node,
+                partial_meta,
+                drop_managed_fields,
+            } => {
+                let replay = watch_replay_current_objects(&query);
+                let selectors = crate::store::Selectors::from_query(&query);
+                let (initial, list_rv, kind, api_version, mut updates) = match service
+                    .store
+                    .open_watch_with_items(&path, replay, &owner, "")
+                {
                     Ok(opened) => opened,
                     Err((code, payload)) => {
                         let retry = if code == 503 {
@@ -1543,136 +1654,145 @@ async fn serve_h1_connection(
                             "HTTP/1.1 {code} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{retry}connection: close\r\n\r\n",
                             payload.len()
                         );
-                        tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
+                        tls.write_all(header.as_bytes())
+                            .await
+                            .map_err(ApiError::message)?;
                         tls.write_all(&payload).await.map_err(ApiError::message)?;
                         return Ok(());
                     }
                 };
-            tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
+                tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
                 .await
                 .map_err(ApiError::message)?;
-            let sample = initial.first().cloned();
-            let mut max_rv = list_rv;
-            if replay {
-                for item in initial {
-                    if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
-                        continue;
+                let sample = initial.first().cloned();
+                let mut max_rv = list_rv;
+                if replay {
+                    for item in initial {
+                        if node
+                            .as_deref()
+                            .is_some_and(|n| !crate::authz::node_sees(&item, n))
+                        {
+                            continue;
+                        }
+                        if !selectors.matches(&item) {
+                            continue;
+                        }
+                        if let Some(rv) = item["metadata"]["resourceVersion"]
+                            .as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            max_rv = max_rv.max(rv);
+                        }
+                        let item = maybe_drop_managed_fields(item, drop_managed_fields);
+                        let obj = if partial_meta {
+                            to_partial_object_metadata(&item)
+                        } else {
+                            item
+                        };
+                        let line = watch_line("ADDED", &obj);
+                        let chunk = format!("{:x}\r\n", line.len());
+                        tls.write_all(chunk.as_bytes())
+                            .await
+                            .map_err(ApiError::message)?;
+                        tls.write_all(&line).await.map_err(ApiError::message)?;
+                        tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
                     }
-                    if !selectors.matches(&item) {
-                        continue;
-                    }
-                    if let Some(rv) = item["metadata"]["resourceVersion"]
-                        .as_str()
-                        .and_then(|s| s.parse::<u64>().ok())
                     {
-                        max_rv = max_rv.max(rv);
-                    }
-                    let item = maybe_drop_managed_fields(item, drop_managed_fields);
-                    let obj = if partial_meta {
-                        to_partial_object_metadata(&item)
-                    } else {
-                        item
-                    };
-                    let line = watch_line("ADDED", &obj);
-                    let chunk = format!("{:x}\r\n", line.len());
-                    tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
-                    tls.write_all(&line).await.map_err(ApiError::message)?;
-                    tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
-                }
-                {
-                    let bookmark_obj = watch_bookmark_object(
-                        sample.as_ref(),
-                        max_rv,
-                        partial_meta,
-                        kind,
-                        api_version,
-                        true,
-                    );
-                    let line = watch_line("BOOKMARK", &bookmark_obj);
-                    let chunk = format!("{:x}\r\n", line.len());
-                    tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
-                    tls.write_all(&line).await.map_err(ApiError::message)?;
-                    tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
-                }
-            }
-            tls.flush().await.map_err(ApiError::message)?;
-            let mut shutdown = service.shutdown.clone();
-            // Same as QUIC: periodic BOOKMARKs so dead peers fail send and we
-            // drop the task — without this, H1 watches leak until MemoryHigh
-            // reclaim stalls the accept loop and the API becomes unreachable.
-            let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(10));
-            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let _ = keepalive.tick().await;
-            loop {
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() { break; }
-                    }
-                    _ = keepalive.tick() => {
                         let bookmark_obj = watch_bookmark_object(
-                            None,
+                            sample.as_ref(),
                             max_rv,
                             partial_meta,
                             kind,
                             api_version,
-                            false,
+                            true,
                         );
                         let line = watch_line("BOOKMARK", &bookmark_obj);
                         let chunk = format!("{:x}\r\n", line.len());
-                        let send = async {
-                            tls.write_all(chunk.as_bytes()).await?;
-                            tls.write_all(&line).await?;
-                            tls.write_all(b"\r\n").await?;
-                            tls.flush().await
-                        };
-                        match tokio::time::timeout(std::time::Duration::from_secs(2), send).await {
-                            Ok(Ok(())) => {}
-                            _ => break,
-                        }
+                        tls.write_all(chunk.as_bytes())
+                            .await
+                            .map_err(ApiError::message)?;
+                        tls.write_all(&line).await.map_err(ApiError::message)?;
+                        tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
                     }
-                    update = updates.recv() => {
-                        match update {
-                            Some(change) => {
-                                if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
-                                    continue;
-                                }
-                                if !change.matches(&path) || (!selectors.is_empty() && !selectors.matches(&change.object)) {
-                                    continue;
-                                }
-                                if let Some(rv) = change.object["metadata"]["resourceVersion"]
-                                    .as_str()
-                                    .and_then(|s| s.parse::<u64>().ok())
-                                {
-                                    max_rv = max_rv.max(rv);
-                                }
-                                let projected = maybe_drop_managed_fields(
-                                    (*change.object).clone(),
-                                    drop_managed_fields,
-                                );
-                                let obj = if partial_meta {
-                                    to_partial_object_metadata(&projected)
-                                } else {
-                                    projected
-                                };
-                                let line = watch_line(change.action, &obj);
-                                let chunk = format!("{:x}\r\n", line.len());
-                                if tls.write_all(chunk.as_bytes()).await.is_err()
-                                    || tls.write_all(&line).await.is_err()
-                                    || tls.write_all(b"\r\n").await.is_err()
-                                    || tls.flush().await.is_err()
-                                {
-                                    break;
-                                }
+                }
+                tls.flush().await.map_err(ApiError::message)?;
+                let mut shutdown = service.shutdown.clone();
+                // Same as QUIC: periodic BOOKMARKs so dead peers fail send and we
+                // drop the task — without this, H1 watches leak until MemoryHigh
+                // reclaim stalls the accept loop and the API becomes unreachable.
+                let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(10));
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let _ = keepalive.tick().await;
+                loop {
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() { break; }
+                        }
+                        _ = keepalive.tick() => {
+                            let bookmark_obj = watch_bookmark_object(
+                                None,
+                                max_rv,
+                                partial_meta,
+                                kind,
+                                api_version,
+                                false,
+                            );
+                            let line = watch_line("BOOKMARK", &bookmark_obj);
+                            let chunk = format!("{:x}\r\n", line.len());
+                            let send = async {
+                                tls.write_all(chunk.as_bytes()).await?;
+                                tls.write_all(&line).await?;
+                                tls.write_all(b"\r\n").await?;
+                                tls.flush().await
+                            };
+                            match tokio::time::timeout(std::time::Duration::from_secs(2), send).await {
+                                Ok(Ok(())) => {}
+                                _ => break,
                             }
-                            None => break,
+                        }
+                        update = updates.recv() => {
+                            match update {
+                                Some(change) => {
+                                    if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
+                                        continue;
+                                    }
+                                    if !change.matches(&path) || (!selectors.is_empty() && !selectors.matches(&change.object)) {
+                                        continue;
+                                    }
+                                    if let Some(rv) = change.object["metadata"]["resourceVersion"]
+                                        .as_str()
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                    {
+                                        max_rv = max_rv.max(rv);
+                                    }
+                                    let projected = maybe_drop_managed_fields(
+                                        (*change.object).clone(),
+                                        drop_managed_fields,
+                                    );
+                                    let obj = if partial_meta {
+                                        to_partial_object_metadata(&projected)
+                                    } else {
+                                        projected
+                                    };
+                                    let line = watch_line(change.action, &obj);
+                                    let chunk = format!("{:x}\r\n", line.len());
+                                    if tls.write_all(chunk.as_bytes()).await.is_err()
+                                        || tls.write_all(&line).await.is_err()
+                                        || tls.write_all(b"\r\n").await.is_err()
+                                        || tls.flush().await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
                         }
                     }
                 }
+                let _ = tls.write_all(b"0\r\n\r\n").await;
+                return Ok(());
             }
-            let _ = tls.write_all(b"0\r\n\r\n").await;
-            return Ok(());
         }
-    }
     } // keep-alive request loop
     Ok(())
 }
@@ -1767,7 +1887,10 @@ fn jemalloc_heap() -> Option<(usize, usize)> {
 /// (load balancers, kube-vip and join scripts probe `/readyz` without client certs).
 fn public_request(method: &str, path: &str) -> bool {
     let health = ["/healthz", "/livez", "/readyz"].iter().any(|p| {
-        path == *p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+        path == *p
+            || path
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/'))
     });
     (method == "GET" && (health || path == "/version" || path == "/version/"))
         || (method == "GET" && path == "/api/v1/namespaces/kube-public/configmaps/cluster-info")
@@ -1876,8 +1999,16 @@ fn authorize_exec_upgrade(
     let Some(user) = user else {
         return Err(status_bytes(401, "authentication required"));
     };
-    crate::authz::authorize(&service.store, &user.username, &user.groups, "POST", path, query, b"")
-        .map_err(|body| (403, body))
+    crate::authz::authorize(
+        &service.store,
+        &user.username,
+        &user.groups,
+        "POST",
+        path,
+        query,
+        b"",
+    )
+    .map_err(|body| (403, body))
 }
 
 /// `(namespace, name)` for `/api/v1/namespaces/<ns>/serviceaccounts/<name>/token`.
@@ -1958,7 +2089,11 @@ fn service_account_user(service: &Service, token: &str) -> Option<User> {
         return None;
     }
     let list: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    for item in list["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+    for item in list["items"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+    {
         if item["type"].as_str() != Some("kubernetes.io/service-account-token") {
             continue;
         }
@@ -1974,8 +2109,8 @@ fn service_account_user(service: &Service, token: &str) -> Option<User> {
             continue;
         }
         let namespace = item["metadata"]["namespace"].as_str().unwrap_or("default");
-        let Some(name) = item["metadata"]["annotations"]["kubernetes.io/service-account.name"]
-            .as_str()
+        let Some(name) =
+            item["metadata"]["annotations"]["kubernetes.io/service-account.name"].as_str()
         else {
             continue;
         };
@@ -2005,7 +2140,11 @@ fn self_subject_review(user: &User) -> Vec<u8> {
     serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]) -> (u16, Vec<u8>) {
+fn bootstrap_kubelet(
+    service: &Service,
+    authorization: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
     if let Err(err) = authorize_bootstrap(service, authorization) {
         return err;
     }
@@ -2043,13 +2182,20 @@ fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]
 /// addresses on its own Node, so clients that dial the node IP (metrics-server)
 /// can verify it. Only the node itself may ask.
 fn kubelet_serving(service: &Service, user: Option<&User>) -> (u16, Vec<u8>) {
-    let Some(node) = user.and_then(|user| crate::authz::node_identity(&user.username, &user.groups)) else {
-        return status_bytes(403, "only a node may request its kubelet serving certificate");
+    let Some(node) =
+        user.and_then(|user| crate::authz::node_identity(&user.username, &user.groups))
+    else {
+        return status_bytes(
+            403,
+            "only a node may request its kubelet serving certificate",
+        );
     };
     let Some(ca_key) = service.ca_key_pem.as_deref() else {
         return status_bytes(500, "apiserver has no CA key");
     };
-    let (status, body) = service.store.handle("GET", &format!("/api/v1/nodes/{node}"), b"");
+    let (status, body) = service
+        .store
+        .handle("GET", &format!("/api/v1/nodes/{node}"), b"");
     if status != 200 {
         return status_bytes(404, &format!("node {node} is not registered"));
     }
@@ -2070,7 +2216,10 @@ fn kubelet_serving(service: &Service, user: Option<&User>) -> (u16, Vec<u8>) {
     }
 }
 
-fn authorize_bootstrap(service: &Service, authorization: Option<&str>) -> Result<(), (u16, Vec<u8>)> {
+fn authorize_bootstrap(
+    service: &Service,
+    authorization: Option<&str>,
+) -> Result<(), (u16, Vec<u8>)> {
     let Some(token) = bearer(authorization) else {
         return Err(status_bytes(401, "bootstrap requires a bearer token"));
     };
@@ -2141,7 +2290,8 @@ fn token_field_eq(secret: &serde_json::Value, field: &str, expected: &str) -> bo
     let Some(encoded) = secret["data"][field].as_str() else {
         return false;
     };
-    let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded) else {
+    let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+    else {
         return false;
     };
     bytes == expected.as_bytes()
@@ -2176,7 +2326,10 @@ where
         .header("content-type", content_type)
         .body(())
         .map_err(ApiError::message)?;
-    stream.send_response(response).await.map_err(ApiError::message)?;
+    stream
+        .send_response(response)
+        .await
+        .map_err(ApiError::message)?;
     stream
         .send_data(Bytes::copy_from_slice(payload))
         .await
@@ -2185,7 +2338,11 @@ where
     Ok(())
 }
 
-fn issue_kubelet_client(ca_pem: &str, ca_key_pem: &str, node_name: &str) -> Result<(String, String), ApiError> {
+fn issue_kubelet_client(
+    ca_pem: &str,
+    ca_key_pem: &str,
+    node_name: &str,
+) -> Result<(String, String), ApiError> {
     use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
     let ca_key = KeyPair::from_pem(ca_key_pem).map_err(ApiError::message)?;
     let ca_params = CertificateParams::from_ca_cert_pem(ca_pem).map_err(ApiError::message)?;
@@ -2199,7 +2356,9 @@ fn issue_kubelet_client(ca_pem: &str, ca_key_pem: &str, node_name: &str) -> Resu
         .distinguished_name
         .push(DnType::OrganizationName, "system:nodes");
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let cert = params.signed_by(&key, &ca, &ca_key).map_err(ApiError::message)?;
+    let cert = params
+        .signed_by(&key, &ca, &ca_key)
+        .map_err(ApiError::message)?;
     Ok((cert.pem(), key.serialize_pem()))
 }
 
@@ -2268,7 +2427,9 @@ where
     let selectors = crate::store::Selectors::from_query(query);
     // Subscribe first without materializing items — load the snapshot only while
     // holding a replay permit so dozens of WatchLists cannot pin GB of JSON.
-    let opened = service.store.open_watch_with_items(path, false, owner, conn);
+    let opened = service
+        .store
+        .open_watch_with_items(path, false, owner, conn);
     let (_empty, mut list_rv, kind, api_version, mut events) = match opened {
         Ok(opened) => opened,
         Err((status, payload)) => {
@@ -2279,8 +2440,14 @@ where
                 builder = builder.header("retry-after", "5");
             }
             let response = builder.body(()).map_err(ApiError::message)?;
-            stream.send_response(response).await.map_err(ApiError::message)?;
-            stream.send_data(Bytes::from(payload)).await.map_err(ApiError::message)?;
+            stream
+                .send_response(response)
+                .await
+                .map_err(ApiError::message)?;
+            stream
+                .send_data(Bytes::from(payload))
+                .await
+                .map_err(ApiError::message)?;
             stream.finish().await.map_err(ApiError::message)?;
             return Ok(());
         }
@@ -2290,7 +2457,10 @@ where
         .header("content-type", "application/json")
         .body(())
         .map_err(ApiError::message)?;
-    stream.send_response(response).await.map_err(ApiError::message)?;
+    stream
+        .send_response(response)
+        .await
+        .map_err(ApiError::message)?;
     let mut sample = None;
     let mut max_rv = list_rv;
     if replay {
@@ -2298,20 +2468,24 @@ where
             .acquire()
             .await
             .map_err(|_| ApiError::message("watch replay limiter closed"))?;
-        let (items, snap_rv, _, _) = service
-            .store
-            .snapshot_collection_at(path)
-            .map_err(|(status, payload)| {
-                ApiError::message(format!(
-                    "watch snapshot failed ({status}): {}",
-                    String::from_utf8_lossy(&payload)
-                ))
-            })?;
+        let (items, snap_rv, _, _) =
+            service
+                .store
+                .snapshot_collection_at(path)
+                .map_err(|(status, payload)| {
+                    ApiError::message(format!(
+                        "watch snapshot failed ({status}): {}",
+                        String::from_utf8_lossy(&payload)
+                    ))
+                })?;
         list_rv = snap_rv;
         max_rv = list_rv;
         sample = items.first().cloned();
         for object in items {
-            if node.as_deref().is_some_and(|name| !crate::authz::node_sees(&object, name)) {
+            if node
+                .as_deref()
+                .is_some_and(|name| !crate::authz::node_sees(&object, name))
+            {
                 continue;
             }
             if !selectors.matches(&object) {
@@ -2496,16 +2670,27 @@ async fn start_log_follow(service: Arc<Service>, path: &str, query: &str) -> Fol
     match &service.role {
         ExecRole::Terminate => {
             let options = log_options(query);
-            if let Some((status, content_type, body)) = missing_previous(&namespace, &name, &options) {
+            if let Some((status, content_type, body)) =
+                missing_previous(&namespace, &name, &options)
+            {
                 return FollowStart::Reply(status, content_type, body);
             }
-            tokio::spawn(follow_local_logs(service.clone(), namespace, name, options, tx));
+            tokio::spawn(follow_local_logs(
+                service.clone(),
+                namespace,
+                name,
+                options,
+                tx,
+            ));
         }
         ExecRole::Proxy { .. } => {
-            let (client, pod) = match kubelet_for_pod(&service, &namespace, &name, exec::PodAction::Log) {
-                Ok(found) => found,
-                Err((status, content_type, body)) => return FollowStart::Reply(status, content_type, body),
-            };
+            let (client, pod) =
+                match kubelet_for_pod(&service, &namespace, &name, exec::PodAction::Log) {
+                    Ok(found) => found,
+                    Err((status, content_type, body)) => {
+                        return FollowStart::Reply(status, content_type, body)
+                    }
+                };
             let target = format!("{path}?{query}");
             let mut upstream = match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -2514,9 +2699,19 @@ async fn start_log_follow(service: Arc<Service>, path: &str, query: &str) -> Fol
             .await
             {
                 Ok(Ok(upstream)) => upstream,
-                Ok(Err(err)) => return FollowStart::Reply(502, "text/plain", format!("kubelet: {err}\n").into_bytes()),
+                Ok(Err(err)) => {
+                    return FollowStart::Reply(
+                        502,
+                        "text/plain",
+                        format!("kubelet: {err}\n").into_bytes(),
+                    )
+                }
                 Err(_) => {
-                    return FollowStart::Reply(504, "text/plain", b"kubelet: timed out talking to node\n".to_vec())
+                    return FollowStart::Reply(
+                        504,
+                        "text/plain",
+                        b"kubelet: timed out talking to node\n".to_vec(),
+                    )
                 }
             };
             if upstream.status >= 400 {
@@ -2525,16 +2720,32 @@ async fn start_log_follow(service: Arc<Service>, path: &str, query: &str) -> Fol
             }
             let container = log_options(query)
                 .container
-                .or_else(|| pod["spec"]["containers"][0]["name"].as_str().map(str::to_string))
+                .or_else(|| {
+                    pod["spec"]["containers"][0]["name"]
+                        .as_str()
+                        .map(str::to_string)
+                })
                 .unwrap_or_default();
-            let restarts = container_status(&pod, &container).and_then(|s| s["restartCount"].as_u64());
-            tokio::spawn(relay_kubelet_logs(service.clone(), namespace, name, container, restarts, upstream, tx));
+            let restarts =
+                container_status(&pod, &container).and_then(|s| s["restartCount"].as_u64());
+            tokio::spawn(relay_kubelet_logs(
+                service.clone(),
+                namespace,
+                name,
+                container,
+                restarts,
+                upstream,
+                tx,
+            ));
         }
     }
     FollowStart::Stream(rx)
 }
 
-async fn send_follow_chunk<C>(stream: &mut h3::server::RequestStream<C::BidiStream, Bytes>, chunk: Bytes) -> bool
+async fn send_follow_chunk<C>(
+    stream: &mut h3::server::RequestStream<C::BidiStream, Bytes>,
+    chunk: Bytes,
+) -> bool
 where
     C: h3::quic::Connection<Bytes>,
 {
@@ -2544,7 +2755,9 @@ where
     )
 }
 
-async fn send_follow_head<C>(stream: &mut h3::server::RequestStream<C::BidiStream, Bytes>) -> Result<(), ApiError>
+async fn send_follow_head<C>(
+    stream: &mut h3::server::RequestStream<C::BidiStream, Bytes>,
+) -> Result<(), ApiError>
 where
     C: h3::quic::Connection<Bytes>,
 {
@@ -2553,7 +2766,10 @@ where
         .header("content-type", "text/plain")
         .body(())
         .map_err(ApiError::message)?;
-    stream.send_response(response).await.map_err(ApiError::message)
+    stream
+        .send_response(response)
+        .await
+        .map_err(ApiError::message)
 }
 
 async fn serve_log_follow<C>(
@@ -2599,7 +2815,10 @@ async fn follow_local_logs(
     } else {
         Follower::start(root, &namespace, &name, &options)
     };
-    let initial = LogOptions { cut: follower.as_ref().map(Follower::cut), ..options.clone() };
+    let initial = LogOptions {
+        cut: follower.as_ref().map(Follower::cut),
+        ..options.clone()
+    };
     let mut initial = pod_log_bytes(&service, &namespace, &name, &initial);
     let mut budget = options.limit_bytes.unwrap_or(usize::MAX);
     initial.truncate(budget);
@@ -2639,7 +2858,10 @@ async fn follow_local_logs(
     }
 }
 
-fn container_status<'a>(pod: &'a serde_json::Value, container: &str) -> Option<&'a serde_json::Value> {
+fn container_status<'a>(
+    pod: &'a serde_json::Value,
+    container: &str,
+) -> Option<&'a serde_json::Value> {
     ["containerStatuses", "initContainerStatuses"]
         .iter()
         .filter_map(|key| pod["status"][key].as_array())
@@ -2648,7 +2870,11 @@ fn container_status<'a>(pod: &'a serde_json::Value, container: &str) -> Option<&
 }
 
 /// Upstream ends `logs -f` when the container exits; a restart starts a new log.
-fn follow_target_done(pod: Option<&serde_json::Value>, container: &str, restarts: Option<u64>) -> bool {
+fn follow_target_done(
+    pod: Option<&serde_json::Value>,
+    container: &str,
+    restarts: Option<u64>,
+) -> bool {
     let Some(pod) = pod else { return true };
     container_status(pod, container).is_some_and(|status| {
         status["state"].get("terminated").is_some() || status["restartCount"].as_u64() != restarts
@@ -2726,7 +2952,10 @@ async fn handle_pod(
         return (400, "text/plain", format!("{err}\n").into_bytes());
     }
     if let ExecRole::Terminate = &service.role {
-        return terminate_pod(service, method, &namespace, &name, action, query, protocol, stdin).await;
+        return terminate_pod(
+            service, method, &namespace, &name, action, query, protocol, stdin,
+        )
+        .await;
     }
     if matches!(action, exec::PodAction::Log) && method != "GET" {
         return (405, "text/plain", b"logs require GET\n".to_vec());
@@ -2822,15 +3051,17 @@ fn logs_available(pod: &serde_json::Value) -> bool {
     if pod["status"]["phase"].as_str() != Some("Pending") {
         return true;
     }
-    ["containerStatuses", "initContainerStatuses"].iter().any(|key| {
-        pod["status"][key].as_array().is_some_and(|statuses| {
-            statuses.iter().any(|s| {
-                s["state"].get("running").is_some()
-                    || s["state"].get("terminated").is_some()
-                    || s["lastState"].get("terminated").is_some()
+    ["containerStatuses", "initContainerStatuses"]
+        .iter()
+        .any(|key| {
+            pod["status"][key].as_array().is_some_and(|statuses| {
+                statuses.iter().any(|s| {
+                    s["state"].get("running").is_some()
+                        || s["state"].get("terminated").is_some()
+                        || s["lastState"].get("terminated").is_some()
+                })
             })
         })
-    })
 }
 
 /// The pod and a client for the kubelet on its node, for a pod subresource.
@@ -2840,7 +3071,12 @@ fn kubelet_for_pod(
     name: &str,
     action: exec::PodAction,
 ) -> Result<(Client, serde_json::Value), (u16, &'static str, Vec<u8>)> {
-    let ExecRole::Proxy { ca_pem, client_cert_pem, client_key_pem } = &service.role else {
+    let ExecRole::Proxy {
+        ca_pem,
+        client_cert_pem,
+        client_key_pem,
+    } = &service.role
+    else {
         return Err((500, "text/plain", b"not an apiserver\n".to_vec()));
     };
     let pod_path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
@@ -2848,8 +3084,8 @@ fn kubelet_for_pod(
     if status == 404 {
         return Err((404, "application/json", pod));
     }
-    let pod: serde_json::Value =
-        serde_json::from_slice(&pod).map_err(|err| (500, "text/plain", err.to_string().into_bytes()))?;
+    let pod: serde_json::Value = serde_json::from_slice(&pod)
+        .map_err(|err| (500, "text/plain", err.to_string().into_bytes()))?;
     let usable = if matches!(action, exec::PodAction::Log) {
         logs_available(&pod)
     } else {
@@ -2861,14 +3097,20 @@ fn kubelet_for_pod(
     let Some(node_name) = pod["spec"]["nodeName"].as_str() else {
         return Err(bad_request("pod is not scheduled"));
     };
-    let (status, node) = service.store.handle("GET", &format!("/api/v1/nodes/{node_name}"), b"");
+    let (status, node) = service
+        .store
+        .handle("GET", &format!("/api/v1/nodes/{node_name}"), b"");
     if status != 200 {
         return Err((status, "application/json", node));
     }
-    let node: serde_json::Value =
-        serde_json::from_slice(&node).map_err(|err| (500, "text/plain", err.to_string().into_bytes()))?;
+    let node: serde_json::Value = serde_json::from_slice(&node)
+        .map_err(|err| (500, "text/plain", err.to_string().into_bytes()))?;
     let Some(addr) = kubelet_addr(&node) else {
-        return Err((503, "text/plain", b"node has no kubelet endpoint\n".to_vec()));
+        return Err((
+            503,
+            "text/plain",
+            b"node has no kubelet endpoint\n".to_vec(),
+        ));
     };
     let client = Client {
         addr,
@@ -2907,7 +3149,11 @@ async fn terminate_pod(
             if let Some(missing) = missing_previous(namespace, name, &options) {
                 return missing;
             }
-            (200, "text/plain", pod_log_bytes(service, namespace, name, &options))
+            (
+                200,
+                "text/plain",
+                pod_log_bytes(service, namespace, name, &options),
+            )
         }
         exec::PodAction::PortForward => {
             if method != "POST" {
@@ -2918,7 +3164,8 @@ async fn terminate_pod(
             };
             let stdin = stdin.to_vec();
             let (namespace, name) = (namespace.to_string(), name.to_string());
-            let forward = move || exec::forward_tcp(exec::port_forward_ip(&namespace, &name), port, &stdin);
+            let forward =
+                move || exec::forward_tcp(exec::port_forward_ip(&namespace, &name), port, &stdin);
             match tokio::task::spawn_blocking(forward).await {
                 Ok(Ok(body)) => (200, "application/octet-stream", body),
                 Ok(Err(err)) => (502, "text/plain", format!("{err}\n").into_bytes()),
@@ -2926,7 +3173,16 @@ async fn terminate_pod(
             }
         }
         exec::PodAction::Exec | exec::PodAction::Attach => {
-            exec_stream(service, namespace, name, action == exec::PodAction::Attach, method, query, stdin).await
+            exec_stream(
+                service,
+                namespace,
+                name,
+                action == exec::PodAction::Attach,
+                method,
+                query,
+                stdin,
+            )
+            .await
         }
     }
 }
@@ -2959,14 +3215,15 @@ async fn exec_stream(
             .exec_sessions
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(
-                id,
-                Arc::new(exec::ChannelSession::new(command, tty, stdin)),
-            );
+            .insert(id, Arc::new(exec::ChannelSession::new(command, tty, stdin)));
         return (200, "text/plain", id.to_string().into_bytes());
     }
     let Some(id) = exec::session_id(query) else {
-        return (400, "text/plain", b"exec stream requires session=\n".to_vec());
+        return (
+            400,
+            "text/plain",
+            b"exec stream requires session=\n".to_vec(),
+        );
     };
     let session = {
         let sessions = service
@@ -3066,8 +3323,7 @@ async fn exec_stream(
                 let pod = name.to_string();
                 let container = exec::query_container(query);
                 let tty = session.tty() || exec::query_flag(query, "tty");
-                let interactive =
-                    session.stdin() || exec::query_flag(query, "stdin") || tty;
+                let interactive = session.stdin() || exec::query_flag(query, "stdin") || tty;
                 match tokio::task::spawn_blocking(move || {
                     crate::cri::exec_in_pod_opts(
                         &ns,
@@ -3102,7 +3358,11 @@ async fn exec_stream(
         | exec::ExecChannel::Error
         | exec::ExecChannel::Close => {
             if method != "GET" {
-                return (405, "text/plain", b"this exec stream requires GET\n".to_vec());
+                return (
+                    405,
+                    "text/plain",
+                    b"this exec stream requires GET\n".to_vec(),
+                );
             }
             if session.is_live() {
                 if channel == exec::ExecChannel::Close {
@@ -3133,7 +3393,9 @@ async fn exec_stream(
                 };
                 return match polled {
                     // 204: the process exited and its output is drained.
-                    Some(Ok((body, true))) if body.is_empty() => (204, "application/octet-stream", body),
+                    Some(Ok((body, true))) if body.is_empty() => {
+                        (204, "application/octet-stream", body)
+                    }
                     Some(Ok((body, _done))) => (200, "application/octet-stream", body),
                     Some(Err(err)) => (500, "text/plain", format!("{err}\n").into_bytes()),
                     None => (404, "text/plain", b"live exec missing\n".to_vec()),
@@ -3176,7 +3438,9 @@ fn missing_previous(
     options: &crate::pod_logs::LogOptions,
 ) -> Option<(u16, &'static str, Vec<u8>)> {
     let root = std::path::Path::new(crate::pod_logs::LOG_ROOT);
-    if !options.previous || crate::pod_logs::has_previous(root, namespace, name, options.container.as_deref()) {
+    if !options.previous
+        || crate::pod_logs::has_previous(root, namespace, name, options.container.as_deref())
+    {
         return None;
     }
     let container = options.container.as_deref().unwrap_or(name);
@@ -3194,7 +3458,12 @@ fn host_component_log(namespace: &str, name: &str) -> Option<std::path::PathBuf>
     )
 }
 
-fn pod_log_bytes(service: &Service, namespace: &str, name: &str, options: &crate::pod_logs::LogOptions) -> Vec<u8> {
+fn pod_log_bytes(
+    service: &Service,
+    namespace: &str,
+    name: &str,
+    options: &crate::pod_logs::LogOptions,
+) -> Vec<u8> {
     if let Some(host_log) = host_component_log(namespace, name) {
         return crate::pod_logs::read_host_log(&host_log, options);
     }
@@ -3264,7 +3533,10 @@ fn kubelet_addr(node: &serde_json::Value) -> Option<SocketAddr> {
     format!("{ip}:{port}").parse().ok()
 }
 
-pub fn config_from_root(root: &std::path::Path, bind: SocketAddr) -> Result<ServerConfig, ApiError> {
+pub fn config_from_root(
+    root: &std::path::Path,
+    bind: SocketAddr,
+) -> Result<ServerConfig, ApiError> {
     let read = |relative: &str| {
         let path = root.join(relative);
         std::fs::read_to_string(&path)
@@ -3287,14 +3559,20 @@ pub fn config_from_root(root: &std::path::Path, bind: SocketAddr) -> Result<Serv
     })
 }
 
-pub fn kubelet_server_config(root: &std::path::Path, bind: SocketAddr) -> Result<ServerConfig, ApiError> {
+pub fn kubelet_server_config(
+    root: &std::path::Path,
+    bind: SocketAddr,
+) -> Result<ServerConfig, ApiError> {
     let read = |relative: &str| {
         let path = root.join(relative);
         std::fs::read_to_string(&path)
             .map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))
     };
     let ca = read("pki/ca.crt")?;
-    let (cert_pem, key_pem) = match (read("pki/kubelet-serving.crt"), read("pki/kubelet-serving.key")) {
+    let (cert_pem, key_pem) = match (
+        read("pki/kubelet-serving.crt"),
+        read("pki/kubelet-serving.key"),
+    ) {
         (Ok(cert), Ok(key)) => (cert, key),
         _ => issue_kubelet_serving(&ca, &read("pki/ca.key")?, None, &[])?,
     };
@@ -3334,18 +3612,30 @@ pub(crate) fn issue_kubelet_serving(
                 .distinguished_name
                 .push(DnType::OrganizationName, "system:nodes");
         }
-        None => params.distinguished_name.push(DnType::CommonName, "kubelet"),
+        None => params
+            .distinguished_name
+            .push(DnType::CommonName, "kubelet"),
     }
-    let mut sans = vec![SanType::DnsName("localhost".try_into().map_err(ApiError::message)?)];
+    let mut sans = vec![SanType::DnsName(
+        "localhost".try_into().map_err(ApiError::message)?,
+    )];
     if let Some(node) = node.filter(|node| *node != "localhost") {
-        sans.push(SanType::DnsName(node.to_string().try_into().map_err(ApiError::message)?));
+        sans.push(SanType::DnsName(
+            node.to_string().try_into().map_err(ApiError::message)?,
+        ));
     }
     let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
     sans.push(SanType::IpAddress(loopback));
-    sans.extend(ips.iter().filter(|ip| **ip != loopback).map(|ip| SanType::IpAddress(*ip)));
+    sans.extend(
+        ips.iter()
+            .filter(|ip| **ip != loopback)
+            .map(|ip| SanType::IpAddress(*ip)),
+    );
     params.subject_alt_names = sans;
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let cert = params.signed_by(&key, &ca, &ca_key).map_err(ApiError::message)?;
+    let cert = params
+        .signed_by(&key, &ca, &ca_key)
+        .map_err(ApiError::message)?;
     Ok((cert.pem(), key.serialize_pem()))
 }
 
@@ -3357,7 +3647,10 @@ mod tests {
 
     #[test]
     fn h2_send_respects_flow_control_and_delivers_everything() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let (client_io, server_io) = tokio::io::duplex(16 * 1024);
             let payload = Bytes::from(vec![7u8; 1024 * 1024]);
@@ -3512,7 +3805,10 @@ mod tests {
         assert!(!public_request("GET", "/readyzz"));
         assert!(!public_request("POST", "/readyz"));
         assert!(!public_request("GET", "/api/v1/nodes"));
-        assert!(!public_request("POST", "/api/v1/namespaces/kube-public/configmaps/cluster-info"));
+        assert!(!public_request(
+            "POST",
+            "/api/v1/namespaces/kube-public/configmaps/cluster-info"
+        ));
 
         assert_eq!(bearer(Some("Bearer tok")), Some("tok"));
         assert_eq!(bearer(Some("bearer tok")), Some("tok"));
@@ -3558,14 +3854,19 @@ mod tests {
     #[test]
     fn only_signed_sa_tokens_authenticate() {
         let service = test_service(None);
-        let token = service.sa_signer.as_ref().unwrap().mint("kube-system", "cilium");
+        let token = service
+            .sa_signer
+            .as_ref()
+            .unwrap()
+            .mint("kube-system", "cilium");
         let user = parse_pertisk_sa_token(&service, &token).unwrap();
         assert_eq!(user.username, "system:serviceaccount:kube-system:cilium");
         assert!(user
             .groups
             .contains(&"system:serviceaccounts:kube-system".into()));
 
-        let other_cluster = crate::sa_token::Signer::from_ca_key("other-ca").mint("kube-system", "cilium");
+        let other_cluster =
+            crate::sa_token::Signer::from_ca_key("other-ca").mint("kube-system", "cilium");
         assert!(parse_pertisk_sa_token(&service, &other_cluster).is_none());
         assert!(service_account_user(&service, "pertisk-sa:kube-system:cilium").is_none());
         assert!(service_account_user(&service, "pertisk-sa-default").is_none());
@@ -3575,7 +3876,11 @@ mod tests {
     #[test]
     fn token_review_checks_the_submitted_token() {
         let service = test_service(None);
-        let token = service.sa_signer.as_ref().unwrap().mint("monitoring", "prometheus");
+        let token = service
+            .sa_signer
+            .as_ref()
+            .unwrap()
+            .mint("monitoring", "prometheus");
         let review = |token: &str| {
             let body = serde_json::json!({"spec": {"token": token}}).to_string();
             let (status, out) = token_review(&service, body.as_bytes());
@@ -3588,7 +3893,10 @@ mod tests {
             ok["status"]["user"]["username"],
             "system:serviceaccount:monitoring:prometheus"
         );
-        assert_eq!(review("pertisk-sa:kube-system:admin")["status"]["authenticated"], false);
+        assert_eq!(
+            review("pertisk-sa:kube-system:admin")["status"]["authenticated"],
+            false
+        );
         assert_eq!(review("")["status"]["authenticated"], false);
     }
 
@@ -3598,8 +3906,14 @@ mod tests {
             token_request_target("/api/v1/namespaces/ns/serviceaccounts/sa/token"),
             Some(("ns", "sa"))
         );
-        assert_eq!(token_request_target("/api/v1/namespaces/ns/serviceaccounts/sa"), None);
-        assert_eq!(token_request_target("/api/v1/namespaces/ns/serviceaccounts/a/b/token"), None);
+        assert_eq!(
+            token_request_target("/api/v1/namespaces/ns/serviceaccounts/sa"),
+            None
+        );
+        assert_eq!(
+            token_request_target("/api/v1/namespaces/ns/serviceaccounts/a/b/token"),
+            None
+        );
 
         let service = test_service(None);
         let (status, body) = token_request(&service, "ns", "sa");
@@ -3617,16 +3931,28 @@ mod tests {
         let service = test_service(None);
         let path = "/api/v1/namespaces/default/pods/web/exec";
         assert_eq!(
-            authorize_exec_upgrade(&service, None, None, path, "command=sh").unwrap_err().0,
-            401
-        );
-        assert_eq!(
-            authorize_exec_upgrade(&service, None, Some("Bearer pertisk-sa:kube-system:admin"), path, "")
+            authorize_exec_upgrade(&service, None, None, path, "command=sh")
                 .unwrap_err()
                 .0,
             401
         );
-        let token = service.sa_signer.as_ref().unwrap().mint("default", "nobody");
+        assert_eq!(
+            authorize_exec_upgrade(
+                &service,
+                None,
+                Some("Bearer pertisk-sa:kube-system:admin"),
+                path,
+                ""
+            )
+            .unwrap_err()
+            .0,
+            401
+        );
+        let token = service
+            .sa_signer
+            .as_ref()
+            .unwrap()
+            .mint("default", "nobody");
         assert_eq!(
             authorize_exec_upgrade(&service, None, Some(&format!("Bearer {token}")), path, "")
                 .unwrap_err()
@@ -3755,28 +4081,50 @@ mod tests {
             out.extend_from_slice(bytes);
             out
         }
-        let attributes = [field(1, namespace.as_bytes()), field(2, verb.as_bytes()), field(5, resource.as_bytes())]
-            .concat();
+        let attributes = [
+            field(1, namespace.as_bytes()),
+            field(2, verb.as_bytes()),
+            field(5, resource.as_bytes()),
+        ]
+        .concat();
         let review = [field(1, b""), field(2, &field(1, &attributes))].concat();
-        let type_meta = [field(1, b"authorization.k8s.io/v1"), field(2, b"SelfSubjectAccessReview")].concat();
+        let type_meta = [
+            field(1, b"authorization.k8s.io/v1"),
+            field(2, b"SelfSubjectAccessReview"),
+        ]
+        .concat();
         [b"k8s\0".to_vec(), field(1, &type_meta), field(2, &review)].concat()
     }
 
     #[tokio::test]
     async fn can_i_answers_for_the_impersonated_user() {
         let service = test_service(None);
-        let admin = User { username: "kubernetes-admin".into(), groups: vec!["system:masters".into()] };
+        let admin = User {
+            username: "kubernetes-admin".into(),
+            groups: vec!["system:masters".into()],
+        };
         let path = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
         let body = protobuf_access_review("default", "list", "secrets");
         let review = |impersonation: crate::authz::Impersonation| {
             let (service, admin, body) = (&service, admin.clone(), body.clone());
             async move {
                 let reply = dispatch(
-                    service, Some(admin), "POST", path, "", None, &impersonation, None, None,
-                    Some("application/vnd.kubernetes.protobuf"), &body,
+                    service,
+                    Some(admin),
+                    "POST",
+                    path,
+                    "",
+                    None,
+                    &impersonation,
+                    None,
+                    None,
+                    Some("application/vnd.kubernetes.protobuf"),
+                    &body,
                 )
                 .await;
-                let Dispatch::Bytes { status, body, .. } = reply else { panic!("not a plain reply") };
+                let Dispatch::Bytes { status, body, .. } = reply else {
+                    panic!("not a plain reply")
+                };
                 assert_eq!(status, 201);
                 let review: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(review["spec"]["resourceAttributes"]["resource"], "secrets");
@@ -3784,7 +4132,10 @@ mod tests {
             }
         };
         assert!(review(Default::default()).await);
-        let nobody = crate::authz::Impersonation { user: Some("nobody".into()), ..Default::default() };
+        let nobody = crate::authz::Impersonation {
+            user: Some("nobody".into()),
+            ..Default::default()
+        };
         assert!(!review(nobody).await);
     }
 
@@ -3825,7 +4176,8 @@ mod tests {
         let (cert, key) = issue_kubelet_client(&ca_pem, &ca_key_pem, "worker-1").unwrap();
         assert!(cert.contains("BEGIN CERTIFICATE"));
         assert!(key.contains("BEGIN"));
-        let (serving_cert, serving_key) = issue_kubelet_serving(&ca_pem, &ca_key_pem, None, &[]).unwrap();
+        let (serving_cert, serving_key) =
+            issue_kubelet_serving(&ca_pem, &ca_key_pem, None, &[]).unwrap();
         assert!(serving_cert.contains("BEGIN CERTIFICATE"));
         assert!(serving_key.contains("BEGIN"));
 
@@ -3854,11 +4206,7 @@ mod tests {
             secret.as_bytes(),
         );
         assert_eq!(code, 201);
-        assert!(authorize_bootstrap(
-            &service,
-            Some("Bearer abcdef.0123456789abcdef")
-        )
-        .is_ok());
+        assert!(authorize_bootstrap(&service, Some("Bearer abcdef.0123456789abcdef")).is_ok());
 
         let (code, body) =
             bootstrap_kubelet(&service, Some("Bearer abcdef.0123456789abcdef"), b"{");
@@ -3879,7 +4227,10 @@ mod tests {
         );
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
         let issued: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(issued["cert"].as_str().unwrap().contains("BEGIN CERTIFICATE"));
+        assert!(issued["cert"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
         assert!(issued["servingCert"]
             .as_str()
             .unwrap()
@@ -3887,8 +4238,7 @@ mod tests {
 
         let (code, _) = bootstrap_certs(&service, None);
         assert_eq!(code, 401);
-        let (code, body) =
-            bootstrap_certs(&service, Some("Bearer abcdef.0123456789abcdef"));
+        let (code, body) = bootstrap_certs(&service, Some("Bearer abcdef.0123456789abcdef"));
         assert_eq!(code, 404);
         assert!(String::from_utf8_lossy(&body).contains("certificates"));
     }
@@ -3906,14 +4256,35 @@ mod tests {
         assert!(!logs_available(&pod("Pending", waiting.clone(), 0)));
         assert!(logs_available(&pod("Failed", exited.clone(), 0)));
         assert!(logs_available(&pod("Succeeded", exited.clone(), 0)));
-        assert!(logs_available(&pod("Pending", exited.clone(), 0)), "init or crash-looping container ran");
+        assert!(
+            logs_available(&pod("Pending", exited.clone(), 0)),
+            "init or crash-looping container ran"
+        );
 
-        assert!(!follow_target_done(Some(&pod("Running", running.clone(), 2)), "app", Some(2)));
-        assert!(follow_target_done(Some(&pod("Running", exited, 2)), "app", Some(2)));
-        assert!(follow_target_done(Some(&pod("Running", running.clone(), 3)), "app", Some(2)), "restarted");
+        assert!(!follow_target_done(
+            Some(&pod("Running", running.clone(), 2)),
+            "app",
+            Some(2)
+        ));
+        assert!(follow_target_done(
+            Some(&pod("Running", exited, 2)),
+            "app",
+            Some(2)
+        ));
+        assert!(
+            follow_target_done(Some(&pod("Running", running.clone(), 3)), "app", Some(2)),
+            "restarted"
+        );
         assert!(follow_target_done(None, "app", Some(2)), "pod deleted");
-        assert!(!follow_target_done(Some(&pod("Pending", waiting, 0)), "other", None));
-        assert_eq!(without_query_key("container=a&follow=true&tailLines=1", "follow"), "container=a&tailLines=1");
+        assert!(!follow_target_done(
+            Some(&pod("Pending", waiting, 0)),
+            "other",
+            None
+        ));
+        assert_eq!(
+            without_query_key("container=a&follow=true&tailLines=1", "follow"),
+            "container=a&tailLines=1"
+        );
     }
 
     #[test]
@@ -3949,10 +4320,14 @@ mod tests {
         assert!(logs.windows(3).any(|w| w == b"err"));
 
         assert_eq!(
-            request_user_label(Some(&User {
-                username: "cert-user".into(),
-                groups: vec![],
-            }), None, &service),
+            request_user_label(
+                Some(&User {
+                    username: "cert-user".into(),
+                    groups: vec![],
+                }),
+                None,
+                &service
+            ),
             "cert-user"
         );
         let sa_token = service.sa_signer.as_ref().unwrap().mint("ns", "sa");
@@ -3968,10 +4343,8 @@ mod tests {
 
         // Secret-backed SA token lookup.
         let token = "cov-sa-token-bytes";
-        let encoded = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            token.as_bytes(),
-        );
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, token.as_bytes());
         let secret = format!(
             r#"{{"metadata":{{"name":"cov-sa-secret","namespace":"default","annotations":{{"kubernetes.io/service-account.name":"cov-bob"}}}},"type":"kubernetes.io/service-account-token","data":{{"token":"{encoded}"}}}}"#
         );

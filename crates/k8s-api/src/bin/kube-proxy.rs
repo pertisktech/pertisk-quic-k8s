@@ -28,8 +28,14 @@ struct Cli {
 const WATCHES: &[&str] = &["/api/v1/services", "/api/v1/endpoints"];
 
 fn main() {
-    if std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-V" || arg == "version") {
-        println!("{}", k8s_component::version_text(k8s_component::Component::KubeProxy));
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V" || arg == "version")
+    {
+        println!(
+            "{}",
+            k8s_component::version_text(k8s_component::Component::KubeProxy)
+        );
         return;
     }
     let cli = Cli::parse();
@@ -54,7 +60,8 @@ fn main() {
             Ok(client) => {
                 eprintln!("kube-proxy watching the API");
                 if let Err(err) = client.follow(WATCHES, |_client| {
-                    let message = k8s_api::proxy_sync_once(&cli.kubeconfig, &cli.root_dir, options)?;
+                    let message =
+                        k8s_api::proxy_sync_once(&cli.kubeconfig, &cli.root_dir, options)?;
                     print!("{message}");
                     Ok(())
                 }) {
@@ -81,7 +88,8 @@ fn remove_aliases_on_stop(root: PathBuf) {
             }
         };
         runtime.block_on(async {
-            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = async {

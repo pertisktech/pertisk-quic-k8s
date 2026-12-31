@@ -18,14 +18,14 @@ mod gateway_ws;
 mod h3pool;
 mod hpa;
 mod images;
-mod jsonpath;
 pub mod ipam;
+mod jsonpath;
 mod k8s_proto;
 mod kubeconfig;
-mod kubelet_node;
-mod kubelet_sync;
 mod kubectl;
 pub mod kubectl_ops;
+mod kubelet_node;
+mod kubelet_sync;
 mod pod_logs;
 mod reconcile;
 mod runtime;
@@ -36,29 +36,30 @@ mod store;
 mod watch;
 mod webhook;
 
+pub use alias::remove_all as remove_cluster_ip_aliases;
 pub use client::{set_request_timeout, set_server_override, Client};
 pub use compat_cli::filter_component_args;
-pub use kubeconfig::Kubeconfig;
 pub use exec::{native_protocol as native_exec_protocol, ExecOutput};
 pub use forward::program as program_service_forwarding;
-pub use kubelet_sync::sync_once as kubelet_sync_once;
-pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
-pub use kubelet_sync::start_static_pods as kubelet_start_static_pods;
-pub use kubelet_sync::set_max_pods as kubelet_set_max_pods;
-pub use pod_logs::rotate_from_config as kubelet_rotate_logs;
-pub use runtime::supervise as supervise_pods;
-pub use alias::remove_all as remove_cluster_ip_aliases;
-pub use reconcile::{
-    acquire_or_renew_lease, leader_identity, controller_sync_once, mark_pods_running, proxy_sync_once,
-    scheduler_sync_once, sync_controllers, sync_proxy, sync_scheduler, ProxyOptions,
-};
+pub use gateway::{run as run_gateway, GatewayConfig};
+pub use kubeconfig::Kubeconfig;
 pub use kubectl::{
     api_resources, api_versions, apply_file, auth_whoami, cluster_info, config_cmd, cordon_node,
-    create_configmap, create_namespace, create_secret, debug_node_pod, delete, delete_file, describe,
-    expose_resource, get, get_with_output, health, label_or_annotate, patch_resource,
+    create_configmap, create_namespace, create_secret, debug_node_pod, delete, delete_file,
+    describe, expose_resource, get, get_with_output, health, label_or_annotate, patch_resource,
     rollout_restart, rollout_status, run_pod, run_pod_manifest, scale, top, watch_get, RunOptions,
 };
-pub use gateway::{run as run_gateway, GatewayConfig};
+pub use kubelet_sync::set_max_pods as kubelet_set_max_pods;
+pub use kubelet_sync::start_static_pods as kubelet_start_static_pods;
+pub use kubelet_sync::sync_once as kubelet_sync_once;
+pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
+pub use pod_logs::rotate_from_config as kubelet_rotate_logs;
+pub use reconcile::{
+    acquire_or_renew_lease, controller_sync_once, leader_identity, mark_pods_running,
+    proxy_sync_once, scheduler_sync_once, sync_controllers, sync_proxy, sync_scheduler,
+    ProxyOptions,
+};
+pub use runtime::supervise as supervise_pods;
 pub use server::{
     config_from_root, kubelet_server_config, live_quic_connections, spawn_background,
     spawn_background_with_tcp, ExecRole, ServerConfig, ServerHandle,

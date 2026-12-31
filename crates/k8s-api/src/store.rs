@@ -724,7 +724,7 @@ impl Store {
                 self.object(method, resource, &namespace, &name, query, body)
             }
             Target::Status(resource, namespace, name) => {
-                self.status_subresource(method, resource, &namespace, &name, body)
+                self.status_subresource(method, resource, &namespace, &name, query, body)
             }
             Target::Binding(namespace, name) => self.pod_binding(method, &namespace, &name, body),
             Target::Eviction(namespace, name) => {
@@ -1061,7 +1061,14 @@ impl Store {
                 }
                 Err(err) => etcd_status(err),
             },
-            "POST" => self.insert(resource, namespace, None, body, true),
+            "POST" => self.insert(
+                resource,
+                namespace,
+                None,
+                body,
+                true,
+                dry_run_requested(query),
+            ),
             _ => status(405, format!("method {method} is not allowed")),
         }
     }
@@ -1087,8 +1094,15 @@ impl Store {
                 Ok(None) => status(404, format!("{} {name} not found", resource.kind)),
                 Err(err) => etcd_status(err),
             },
-            "PUT" | "POST" => self.insert(resource, namespace, Some(name), body, false),
-            "PATCH" => self.patch(resource, namespace, name, body),
+            "PUT" | "POST" => self.insert(
+                resource,
+                namespace,
+                Some(name),
+                body,
+                false,
+                dry_run_requested(query),
+            ),
+            "PATCH" => self.patch(resource, namespace, name, query, body),
             "DELETE" => self.delete(resource, namespace, name, query, body),
             _ => status(405, format!("method {method} is not allowed")),
         }
@@ -1307,6 +1321,7 @@ impl Store {
         resource: Resource,
         namespace: &str,
         name: &str,
+        query: &str,
         body: &[u8],
     ) -> (u16, Vec<u8>) {
         match method {
@@ -1332,7 +1347,19 @@ impl Store {
                         if !current["status"].is_object() {
                             current["status"] = json!({});
                         }
-                        merge_status_patch(&mut current["status"], st);
+                        if request_patch_kind(&incoming) == PatchKind::Apply {
+                            if let Err((code, msg)) = apply_server_side(
+                                &mut current,
+                                &incoming,
+                                query,
+                                resource,
+                                "status",
+                            ) {
+                                return status(code, msg);
+                            }
+                        } else {
+                            merge_status_patch(&mut current["status"], st);
+                        }
                     } else {
                         // PUT replaces status but keeps unmentioned condition types
                         // when the body only sends a partial conditions list.
@@ -1346,7 +1373,14 @@ impl Store {
                     Ok(b) => b,
                     Err(err) => return status(500, format!("encode status update: {err}")),
                 };
-                self.insert(resource, namespace, Some(name), &bytes, false)
+                self.insert(
+                    resource,
+                    namespace,
+                    Some(name),
+                    &bytes,
+                    false,
+                    dry_run_requested(query),
+                )
             }
             _ => status(405, format!("method {method} is not allowed on status")),
         }
@@ -1388,7 +1422,8 @@ impl Store {
                     Ok(b) => b,
                     Err(err) => return status(500, format!("encode scale update: {err}")),
                 };
-                let (code, stored) = self.insert(resource, namespace, Some(name), &bytes, false);
+                let (code, stored) =
+                    self.insert(resource, namespace, Some(name), &bytes, false, false);
                 if code >= 300 {
                     return (code, stored);
                 }
@@ -1406,6 +1441,7 @@ impl Store {
         resource: Resource,
         namespace: &str,
         name: &str,
+        query: &str,
         body: &[u8],
     ) -> (u16, Vec<u8>) {
         let patch: Value =
@@ -1413,15 +1449,31 @@ impl Store {
                 Ok(value) => value,
                 Err(err) => return status(400, format!("invalid patch: {err}")),
             };
+        let apply = request_patch_kind(&patch) == PatchKind::Apply;
         let mut current = match self.get(resource, namespace, name) {
             Ok(Some(obj)) => obj,
             Ok(None) => {
                 if patch.get("kind").is_some() || patch.get("apiVersion").is_some() {
-                    let bytes = match serde_json::to_vec(&patch) {
+                    let mut created = patch.clone();
+                    if apply {
+                        if let Err((code, msg)) =
+                            apply_server_side(&mut created, &patch, query, resource, "")
+                        {
+                            return status(code, msg);
+                        }
+                    }
+                    let bytes = match serde_json::to_vec(&created) {
                         Ok(b) => b,
                         Err(err) => return status(500, format!("encode applied object: {err}")),
                     };
-                    return self.insert(resource, namespace, Some(name), &bytes, false);
+                    return self.insert(
+                        resource,
+                        namespace,
+                        Some(name),
+                        &bytes,
+                        false,
+                        dry_run_requested(query),
+                    );
                 }
                 return status(404, format!("{} {name} not found", resource.kind));
             }
@@ -1434,13 +1486,33 @@ impl Store {
                 }
             }
             PatchKind::Merge => merge_patch(&mut current, &patch),
-            PatchKind::Strategic | PatchKind::Apply => strategic_merge(&mut current, &patch),
+            PatchKind::Strategic => strategic_merge(&mut current, &patch),
+            PatchKind::Apply => {
+                if query_param(query, "fieldManager").is_some() {
+                    if let Err((code, msg)) =
+                        apply_server_side(&mut current, &patch, query, resource, "")
+                    {
+                        return status(code, msg);
+                    }
+                } else {
+                    // Clients that omit fieldManager keep the historical merge,
+                    // including cert-manager cainjector applies that only name caBundle.
+                    strategic_merge(&mut current, &patch);
+                }
+            }
         }
         let merged = match serde_json::to_vec(&current) {
             Ok(bytes) => bytes,
             Err(err) => return status(500, format!("encode patched object: {err}")),
         };
-        self.insert(resource, namespace, Some(name), &merged, false)
+        self.insert(
+            resource,
+            namespace,
+            Some(name),
+            &merged,
+            false,
+            dry_run_requested(query),
+        )
     }
 
     fn insert(
@@ -1450,12 +1522,13 @@ impl Store {
         name_from_url: Option<&str>,
         body: &[u8],
         create_only: bool,
+        dry_run: bool,
     ) -> (u16, Vec<u8>) {
         // Coalesce BEFORE JSON/protobuf decode — CiliumNode bodies are large and
         // agents PUT multi-Hz; parse+escape dominated apiserver CPU (perf: ~15%
         // serde_json format_escaped_str alone).
         let body_hash = should_coalesce_writes(resource).then(|| coalesce_body_hash(body));
-        if !create_only && should_coalesce_writes(resource) {
+        if !create_only && !dry_run && should_coalesce_writes(resource) {
             if let Some(name) = name_from_url {
                 let ns = if resource.namespaced { namespace } else { "" };
                 // Scope by etcd endpoint so ephemeral stores in one process
@@ -1522,7 +1595,7 @@ impl Store {
         // Skip webhooks+etcd for hot update storms (cilium.io / leases). Must run
         // before admission — cert-manager webhooks on every CiliumNode PUT were
         // a major CPU amp under multi-Hz agent writes.
-        if !create_only && should_coalesce_writes(resource) {
+        if !create_only && !dry_run && should_coalesce_writes(resource) {
             if let Some(resp) = write_coalesce_cached_response(&coalesce_key, body_hash) {
                 return resp;
             }
@@ -1532,12 +1605,9 @@ impl Store {
         {
             let op = if create_only { "CREATE" } else { "UPDATE" };
             if let Err(reason) =
-                self.run_admission_webhooks(resource, &namespace, &name, op, &mut object)
+                self.run_admission_webhooks(resource, &namespace, &name, op, &mut object, dry_run)
             {
-                return status(
-                    403,
-                    format!("admission webhook denied the request: {reason}"),
-                );
+                return status(403, format!("admission webhook {reason}"));
             }
             if !object.is_object() {
                 return status(500, "admission webhook patch replaced the object".into());
@@ -1613,21 +1683,50 @@ impl Store {
             .as_ref()
             .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
         if let Some(meta) = object.get_mut("metadata").and_then(Value::as_object_mut) {
-            if !meta.contains_key("creationTimestamp") {
-                let ts = stored_existing
-                    .as_ref()
-                    .and_then(|s| s["metadata"]["creationTimestamp"].as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(now_rfc3339);
-                meta.insert("creationTimestamp".into(), json!(ts));
+            if let Some(stored) = stored_existing.as_ref() {
+                // UID and creationTimestamp are immutable after create. A PUT
+                // that rewrites them breaks ownerReferences (cert-manager Orders).
+                if let Some(uid) = stored["metadata"]["uid"].as_str() {
+                    meta.insert("uid".into(), json!(uid));
+                }
+                if let Some(ts) = stored["metadata"]["creationTimestamp"].as_str() {
+                    meta.insert("creationTimestamp".into(), json!(ts));
+                }
+                if meta
+                    .get("managedFields")
+                    .map(|v| v.is_null())
+                    .unwrap_or(true)
+                {
+                    if let Some(fields) = stored["metadata"].get("managedFields") {
+                        meta.insert("managedFields".into(), fields.clone());
+                    }
+                }
+                if !meta.contains_key("deletionTimestamp") {
+                    if let Some(ts) = stored["metadata"].get("deletionTimestamp") {
+                        if !ts.is_null() {
+                            meta.insert("deletionTimestamp".into(), ts.clone());
+                        }
+                    }
+                    if let Some(grace) = stored["metadata"].get("deletionGracePeriodSeconds") {
+                        if !grace.is_null() {
+                            meta.insert("deletionGracePeriodSeconds".into(), grace.clone());
+                        }
+                    }
+                }
+            } else {
+                if !meta.contains_key("creationTimestamp") {
+                    meta.insert("creationTimestamp".into(), json!(now_rfc3339()));
+                }
+                if !meta.contains_key("uid") {
+                    meta.insert("uid".into(), json!(unique_uid(&key)));
+                }
             }
-            if !meta.contains_key("uid") {
-                let uid = stored_existing
-                    .as_ref()
-                    .and_then(|s| s["metadata"]["uid"].as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| unique_uid(&key));
-                meta.insert("uid".into(), json!(uid));
+        }
+        if let Some(stored) = stored_existing.as_ref() {
+            if object.get("status").map(Value::is_null).unwrap_or(true) {
+                if let Some(status) = stored.get("status") {
+                    object["status"] = status.clone();
+                }
             }
         }
         if resource.kind == "Node" {
@@ -1636,10 +1735,21 @@ impl Store {
             {
                 return etcd_status(err);
             }
+            if let Some(stored) = stored_existing.as_ref() {
+                merge_node_put_status(&mut object, stored);
+            }
+        }
+        if resource.kind == "Pod" {
+            default_pod_spec(&mut object);
         }
         let persisted = without_version(&object);
+        if dry_run {
+            // Admission and defaulting already ran; dryRun=All must not write.
+            let response = project_event_for_api(persisted, resource.api_version);
+            return json_response(if existing.is_some() { 200 } else { 201 }, &response);
+        }
         if let (Some(existing), Some(stored)) = (&existing, &stored_existing) {
-            if without_version(stored) == persisted {
+            if stored_objects_equal(stored, &persisted) {
                 let resp = json_response(200, &stamp(stored.clone(), existing.mod_revision));
                 if let Some(body_hash) = body_hash {
                     write_coalesce_mark(
@@ -1683,6 +1793,21 @@ impl Store {
             "ADDED"
         };
         let object = stamp(persisted, revision);
+        if existing.is_some()
+            && stored_existing.as_ref().is_some_and(has_finalizers)
+            && !has_finalizers(&object)
+            && object["metadata"]["deletionTimestamp"].as_str().is_some()
+        {
+            match self.etcd.delete(&key) {
+                Ok(true) => {
+                    self.publish("DELETED", &object);
+                    let response = project_event_for_api(object, resource.api_version);
+                    return json_response(200, &response);
+                }
+                Ok(false) => return status(404, format!("{} {name} not found", resource.kind)),
+                Err(err) => return etcd_status(err),
+            }
+        }
         if let Some(namespace) = created_namespace {
             self.publish("ADDED", &namespace);
         }
@@ -1846,6 +1971,7 @@ impl Store {
         name: &str,
         operation: &str,
         object: &mut Value,
+        dry_run: bool,
     ) -> Result<(), String> {
         // High-churn controllers (Cilium, leases, endpoints) were forking `curl`
         // and re-listing webhook configurations on every PUT — that alone
@@ -1893,6 +2019,7 @@ impl Store {
                         operation,
                         object,
                         old.as_ref(),
+                        dry_run,
                     );
                     let wh_name = wh["name"].as_str().unwrap_or("unknown");
                     match self.call_webhook(wh, &review) {
@@ -1901,7 +2028,7 @@ impl Store {
                                 let msg = response["status"]["message"]
                                     .as_str()
                                     .unwrap_or(kind.denied_message());
-                                return Err(msg.to_string());
+                                return Err(format!("\"{wh_name}\" denied the request: {msg}"));
                             }
                             if kind == WebhookKind::Mutating {
                                 apply_webhook_patch(object, &response).map_err(|err| {
@@ -1911,7 +2038,7 @@ impl Store {
                         }
                         Err(err) if wh["failurePolicy"].as_str().unwrap_or("Fail") == "Fail" => {
                             return Err(format!(
-                                "webhook {wh_name} failed and failurePolicy is Fail: {err}"
+                                "\"{wh_name}\" failed and failurePolicy is Fail: {err}"
                             ));
                         }
                         Err(err) => {
@@ -2058,6 +2185,18 @@ impl Store {
                     }
                 }
             }
+        }
+        // Stay until the last finalizer is cleared. A pod force-delete
+        // (`gracePeriodSeconds=0`) still waits here, matching upstream.
+        if resource.kind != "Namespace" && has_finalizers(&object) {
+            if object["metadata"]["deletionTimestamp"].is_null() {
+                object["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                match self.persist_object(resource, namespace, name, object) {
+                    Ok(updated) => return json_response(200, &updated),
+                    Err(err) => return etcd_status(err),
+                }
+            }
+            return json_response(200, &object);
         }
         match self.etcd.delete(&key) {
             Ok(true) => {
@@ -3643,6 +3782,9 @@ fn stamp(mut object: Value, revision: u64) -> Value {
     if object["kind"] == "Secret" {
         default_secret_type(&mut object);
     }
+    if object["kind"] == "Pod" {
+        default_pod_spec(&mut object);
+    }
     if object["kind"] == "Namespace" {
         if !object["status"].is_object() {
             object["status"] = json!({});
@@ -3972,6 +4114,84 @@ fn requested_grace(query: &str, body: &[u8]) -> Option<i64> {
         })
 }
 
+/// Keep kubelet-owned and CNI-owned node conditions across a PUT that only
+/// sends a subset (kubelet used to wipe NetworkUnavailable every sync).
+fn merge_node_put_status(object: &mut Value, stored: &Value) {
+    if object.get("status").map(Value::is_null).unwrap_or(true) {
+        return;
+    }
+    if !object["status"].is_object() || !stored["status"].is_object() {
+        return;
+    }
+    let incoming = object["status"].clone();
+    let mut merged = stored["status"].clone();
+    merge_status_put(&mut merged, &incoming);
+    object["status"] = merged;
+}
+
+/// Upstream Pod admission defaults that clients and controllers rely on.
+fn default_pod_spec(object: &mut Value) {
+    if !object["spec"].is_object() {
+        object["spec"] = json!({});
+    }
+    if object["spec"]["restartPolicy"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty()
+    {
+        object["spec"]["restartPolicy"] = json!("Always");
+    }
+    if object["spec"]["dnsPolicy"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty()
+    {
+        object["spec"]["dnsPolicy"] = json!("ClusterFirst");
+    }
+    if object["spec"]["schedulerName"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty()
+    {
+        object["spec"]["schedulerName"] = json!("default-scheduler");
+    }
+    if object["spec"]["terminationGracePeriodSeconds"].is_null() {
+        object["spec"]["terminationGracePeriodSeconds"] = json!(30);
+    }
+    default_pod_tolerations(object);
+}
+
+fn default_pod_tolerations(object: &mut Value) {
+    let mut tols = object["spec"]["tolerations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for key in [
+        "node.kubernetes.io/not-ready",
+        "node.kubernetes.io/unreachable",
+    ] {
+        let already = tols.iter().any(|tol| {
+            let effect = tol["effect"].as_str().unwrap_or("");
+            if !effect.is_empty() && effect != "NoExecute" {
+                return false;
+            }
+            let op = tol["operator"].as_str().unwrap_or("Equal");
+            let tol_key = tol["key"].as_str().unwrap_or("");
+            op == "Exists" && (tol_key.is_empty() || tol_key == key) || tol_key == key
+        });
+        if already {
+            continue;
+        }
+        tols.push(json!({
+            "key": key,
+            "operator": "Exists",
+            "effect": "NoExecute",
+            "tolerationSeconds": 300
+        }));
+    }
+    object["spec"]["tolerations"] = json!(tols);
+}
+
 /// Upstream pod delete grace: unscheduled or finished pods go at once,
 /// otherwise the requested grace, else `terminationGracePeriodSeconds` (30).
 fn pod_delete_grace(pod: &Value, requested: Option<i64>) -> i64 {
@@ -3996,12 +4216,42 @@ fn without_version(value: &Value) -> Value {
         .and_then(|meta| meta.as_object_mut())
     {
         meta.remove("resourceVersion");
-        // Agents/controllers rewrite these every PUT even when the object is
-        // otherwise identical; leaving them in forces etcd+watch fan-out.
-        meta.remove("managedFields");
+        // Agents/controllers rewrite generation every PUT even when the object
+        // is otherwise identical; leaving it in forces etcd+watch fan-out.
+        // managedFields stay: server-side apply needs the previous owner set
+        // to drop fields a manager no longer applies (Challenge finalizers).
         meta.remove("generation");
     }
     copy
+}
+
+fn has_finalizers(object: &Value) -> bool {
+    object["metadata"]["finalizers"]
+        .as_array()
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        })
+}
+
+fn strip_managed_fields_time(value: &mut Value) {
+    let Some(entries) = value["metadata"]["managedFields"].as_array_mut() else {
+        return;
+    };
+    for entry in entries {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove("time");
+        }
+    }
+}
+
+fn stored_objects_equal(stored: &Value, next: &Value) -> bool {
+    let mut a = without_version(stored);
+    let mut b = without_version(next);
+    strip_managed_fields_time(&mut a);
+    strip_managed_fields_time(&mut b);
+    a == b
 }
 
 /// Drop `.data` from Helm release Secrets in watch fan-out only (list/GET keep
@@ -4298,6 +4548,348 @@ enum PatchKind {
     Apply,
 }
 
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == key {
+            let val = percent_decode(v);
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn query_flag(query: &str, key: &str) -> bool {
+    matches!(
+        query_param(query, key).as_deref(),
+        Some("true") | Some("1") | Some("True")
+    )
+}
+
+/// Kubernetes `dryRun=All` runs admission and defaulting, then skips the write.
+fn dry_run_requested(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, "All"));
+        key == "dryRun"
+            && value
+                .split(',')
+                .any(|part| part == "All" || part.is_empty())
+    })
+}
+
+const SSA_SKIP_META: &[&str] = &[
+    "name",
+    "namespace",
+    "uid",
+    "resourceVersion",
+    "generation",
+    "creationTimestamp",
+    "deletionTimestamp",
+    "deletionGracePeriodSeconds",
+    "managedFields",
+    "selfLink",
+];
+
+fn fields_v1(value: &Value, field: Option<&str>) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k.starts_with('$') || v.is_null() {
+                    continue;
+                }
+                if field.is_none() && (k == "apiVersion" || k == "kind") {
+                    continue;
+                }
+                if field == Some("metadata") && SSA_SKIP_META.contains(&k.as_str()) {
+                    continue;
+                }
+                out.insert(format!("f:{k}"), fields_v1(v, Some(k)));
+            }
+            if out.is_empty() {
+                json!({ ".": {} })
+            } else {
+                Value::Object(out)
+            }
+        }
+        Value::Array(items) if field == Some("finalizers") => {
+            let mut out = serde_json::Map::new();
+            out.insert(".".into(), json!({}));
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.insert(format!("v:{}", json!(s)), json!({}));
+                }
+            }
+            Value::Object(out)
+        }
+        _ => json!({ ".": {} }),
+    }
+}
+
+fn fields_v1_paths(fields: &Value, prefix: &[String], out: &mut Vec<Vec<String>>) {
+    let Some(map) = fields.as_object() else {
+        if !prefix.is_empty() {
+            out.push(prefix.to_vec());
+        }
+        return;
+    };
+    let mut nested = false;
+    for (k, v) in map {
+        if k == "." {
+            continue;
+        }
+        nested = true;
+        let mut path = prefix.to_vec();
+        path.push(k.clone());
+        fields_v1_paths(v, &path, out);
+    }
+    if !nested && !prefix.is_empty() {
+        out.push(prefix.to_vec());
+    }
+}
+
+fn path_is_prefix(prefix: &[String], path: &[String]) -> bool {
+    path.len() >= prefix.len() && path[..prefix.len()] == *prefix
+}
+
+fn managed_fields_entries(object: &Value) -> Vec<Value> {
+    object["metadata"]["managedFields"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn manager_fields(object: &Value, manager: &str, operation: &str, subresource: &str) -> Value {
+    managed_fields_entries(object)
+        .into_iter()
+        .find(|entry| {
+            entry["manager"].as_str() == Some(manager)
+                && entry["operation"].as_str() == Some(operation)
+                && entry["subresource"].as_str().unwrap_or("") == subresource
+        })
+        .map(|entry| entry["fieldsV1"].clone())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn other_manager_paths(
+    object: &Value,
+    manager: &str,
+    operation: &str,
+    subresource: &str,
+) -> Vec<Vec<String>> {
+    let mut paths = Vec::new();
+    for entry in managed_fields_entries(object) {
+        if entry["manager"].as_str() == Some(manager)
+            && entry["operation"].as_str() == Some(operation)
+            && entry["subresource"].as_str().unwrap_or("") == subresource
+        {
+            continue;
+        }
+        fields_v1_paths(&entry["fieldsV1"], &[], &mut paths);
+    }
+    paths
+}
+
+fn path_owned(paths: &[Vec<String>], path: &[String]) -> bool {
+    paths
+        .iter()
+        .any(|owned| path_is_prefix(owned, path) || path_is_prefix(path, owned))
+}
+
+fn decode_finalizer_token(token: &str) -> Option<String> {
+    let raw = token.strip_prefix("v:")?;
+    serde_json::from_str(raw).ok()
+}
+
+fn drop_owned_path(object: &mut Value, path: &[String]) {
+    if path.is_empty() {
+        return;
+    }
+    if let Some(last) = path.last() {
+        if let Some(finalizer) = decode_finalizer_token(last) {
+            if path.iter().any(|part| part == "f:finalizers") {
+                if let Some(arr) = object
+                    .pointer_mut("/metadata/finalizers")
+                    .and_then(Value::as_array_mut)
+                {
+                    arr.retain(|item| item.as_str() != Some(finalizer.as_str()));
+                    if arr.is_empty() {
+                        if let Some(meta) =
+                            object.get_mut("metadata").and_then(Value::as_object_mut)
+                        {
+                            meta.remove("finalizers");
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let mut cursor = object;
+    for (i, part) in path.iter().enumerate() {
+        let Some(key) = part.strip_prefix("f:") else {
+            return;
+        };
+        if i + 1 == path.len() {
+            if let Some(map) = cursor.as_object_mut() {
+                map.remove(key);
+            }
+            return;
+        }
+        let Some(next) = cursor.get_mut(key) else {
+            return;
+        };
+        cursor = next;
+    }
+}
+
+fn union_finalizers(current: &mut Value, apply: &Value) {
+    let Some(incoming) = apply["metadata"]["finalizers"].as_array() else {
+        return;
+    };
+    if !current["metadata"].is_object() {
+        current["metadata"] = json!({});
+    }
+    let mut merged = current["metadata"]["finalizers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for item in incoming {
+        if !merged.iter().any(|have| have == item) {
+            merged.push(item.clone());
+        }
+    }
+    current["metadata"]["finalizers"] = json!(merged);
+}
+
+fn set_manager_fields(
+    object: &mut Value,
+    manager: &str,
+    operation: &str,
+    subresource: &str,
+    api_version: &str,
+    fields: Value,
+) {
+    if !object["metadata"].is_object() {
+        object["metadata"] = json!({});
+    }
+    let mut entries = managed_fields_entries(object);
+    entries.retain(|entry| {
+        !(entry["manager"].as_str() == Some(manager)
+            && entry["operation"].as_str() == Some(operation)
+            && entry["subresource"].as_str().unwrap_or("") == subresource)
+    });
+    let mut entry = json!({
+        "manager": manager,
+        "operation": operation,
+        "apiVersion": api_version,
+        "time": now_rfc3339(),
+        "fieldsType": "FieldsV1",
+        "fieldsV1": fields,
+    });
+    if !subresource.is_empty() {
+        entry["subresource"] = json!(subresource);
+    }
+    entries.push(entry);
+    object["metadata"]["managedFields"] = json!(entries);
+}
+
+/// Server-side apply: merge the submitted fields and drop fields this manager
+/// previously owned but no longer applies. cert-manager 1.21 clears Challenge
+/// finalizers by applying metadata with `finalizers` omitted (`omitempty`).
+fn apply_server_side(
+    current: &mut Value,
+    apply: &Value,
+    query: &str,
+    resource: Resource,
+    subresource: &str,
+) -> Result<(), (u16, String)> {
+    let Some(manager) = query_param(query, "fieldManager") else {
+        if subresource == "status" {
+            if let Some(st) = apply.get("status") {
+                if !current["status"].is_object() {
+                    current["status"] = json!({});
+                }
+                merge_status_patch(&mut current["status"], st);
+            }
+        } else {
+            strategic_merge(current, apply);
+        }
+        return Ok(());
+    };
+    let force = query_flag(query, "force");
+    let mut apply_cfg = apply.clone();
+    if let Some(meta) = apply_cfg.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("managedFields");
+        meta.remove("resourceVersion");
+        meta.remove("uid");
+        meta.remove("creationTimestamp");
+    }
+    if subresource == "status" {
+        apply_cfg = json!({ "status": apply_cfg.get("status").cloned().unwrap_or(json!({})) });
+    } else if let Some(obj) = apply_cfg.as_object_mut() {
+        obj.remove("status");
+    }
+    let new_fields = fields_v1(&apply_cfg, None);
+    let old_fields = manager_fields(current, &manager, "Apply", subresource);
+    let mut new_paths = Vec::new();
+    fields_v1_paths(&new_fields, &[], &mut new_paths);
+    let mut old_paths = Vec::new();
+    fields_v1_paths(&old_fields, &[], &mut old_paths);
+    let other_paths = other_manager_paths(current, &manager, "Apply", subresource);
+    if !force {
+        let conflicts: Vec<String> = new_paths
+            .iter()
+            .filter(|path| path_owned(&other_paths, path))
+            .map(|path| path.join("/"))
+            .collect();
+        if !conflicts.is_empty() {
+            return Err((
+                409,
+                format!("Apply failed with {conflicts:?}: conflict with another field manager"),
+            ));
+        }
+    }
+    old_paths.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    for path in old_paths {
+        if new_paths.iter().any(|keep| path_is_prefix(&path, keep)) {
+            continue;
+        }
+        if path_owned(&other_paths, &path) && !force {
+            continue;
+        }
+        drop_owned_path(current, &path);
+    }
+    let kept_finalizers = current["metadata"]["finalizers"].clone();
+    if subresource == "status" {
+        if !current["status"].is_object() {
+            current["status"] = json!({});
+        }
+        if let Some(st) = apply.get("status") {
+            strategic_merge(&mut current["status"], st);
+        }
+    } else {
+        strategic_merge(current, &apply_cfg);
+        if apply_cfg["metadata"].get("finalizers").is_some() {
+            current["metadata"]["finalizers"] = kept_finalizers;
+            union_finalizers(current, &apply_cfg);
+        }
+    }
+    set_manager_fields(
+        current,
+        &manager,
+        "Apply",
+        subresource,
+        resource.api_version,
+        new_fields,
+    );
+    Ok(())
+}
+
 fn request_patch_kind(patch: &Value) -> PatchKind {
     let content_type = REQUEST_CONTENT_TYPE
         .with(|cell| cell.borrow().clone())
@@ -4543,6 +5135,7 @@ fn admission_review(
     operation: &str,
     object: &Value,
     old: Option<&Value>,
+    dry_run: bool,
 ) -> Value {
     let (group, version) = resource
         .api_version
@@ -4558,7 +5151,7 @@ fn admission_review(
         "namespace": namespace,
         "operation": operation,
         "object": object,
-        "dryRun": false
+        "dryRun": dry_run
     });
     if let Some(old) = old {
         request["oldObject"] = old.clone();
@@ -5999,13 +6592,69 @@ mod tests {
         assert_eq!(code, 200);
         let (code, body) = store.handle("POST", cms, br#"{"metadata":{"name":"c2"}}"#);
         assert_eq!(code, 403);
-        assert!(String::from_utf8_lossy(&body).contains("not mutated"));
+        let denied: Value = serde_json::from_slice(&body).unwrap();
+        let message = denied["message"].as_str().unwrap_or("");
+        assert!(message.contains("not mutated"), "{message}");
+        assert!(
+            message.contains("admission webhook \"check.test.io\" denied the request:"),
+            "{message}"
+        );
         let (code, _) = store.handle(
             "DELETE",
             &format!("{base}/validatingwebhookconfigurations/check"),
             b"",
         );
         assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn dry_run_create_runs_admission_without_persisting() {
+        static SAW_DRY_RUN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let (validate_url, validate_ca) = crate::webhook::test_webhook(|req| {
+            if req["dryRun"] == true {
+                SAW_DRY_RUN.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            json!({"allowed": true})
+        });
+        let store = Store::default();
+        let config = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "dry-run-check"},
+            "webhooks": [{
+                "name": "webhook.cert-manager.io",
+                "failurePolicy": "Fail",
+                "clientConfig": {"url": validate_url, "caBundle": validate_ca},
+                "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"]}]
+            }]
+        });
+        let (code, _) = store.handle(
+            "POST",
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+            config.to_string().as_bytes(),
+        );
+        assert_eq!(code, 201);
+        let (code, body) = store.handle(
+            "POST",
+            "/api/v1/namespaces/default/configmaps?dryRun=All",
+            br#"{"metadata":{"generateName":"cmapichecker-valid-"},"data":{"a":"1"}}"#,
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        let name = created["metadata"]["name"].as_str().unwrap();
+        assert!(name.starts_with("cmapichecker-valid-"), "{name}");
+        assert!(created["metadata"]["uid"].as_str().is_some());
+        assert!(
+            SAW_DRY_RUN.load(std::sync::atomic::Ordering::SeqCst),
+            "AdmissionReview.dryRun"
+        );
+        let (code, _) = store.handle(
+            "GET",
+            &format!("/api/v1/namespaces/default/configmaps/{name}"),
+            b"",
+        );
+        assert_eq!(code, 404, "dryRun=All must not persist");
     }
 
     #[test]
@@ -6636,7 +7285,11 @@ mod tests {
             "webhooks": [{"name": "a.example.com", "clientConfig": {"caBundle": "Q0E="}}]
         });
         let (code, body) = with_request_context(None, Some("application/apply-patch+yaml"), || {
-            store.handle("PATCH", path, apply.to_string().as_bytes())
+            store.handle(
+                "PATCH",
+                &format!("{path}?fieldManager=cainjector&force=true"),
+                apply.to_string().as_bytes(),
+            )
         });
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
         let obj = get(&store);
@@ -6756,6 +7409,135 @@ mod tests {
 
         let (code, _) = store.handle("DELETE", path, b"");
         assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn apply_omit_drops_finalizers_owned_by_that_manager() {
+        let store = Store::default();
+        let path = "/api/v1/namespaces/default/configmaps/ssa-finalizer";
+        let (code, _) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"ssa-finalizer","namespace":"default"},"data":{"k":"v"}}"#,
+        );
+        assert_eq!(code, 201);
+        let add = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "ssa-finalizer",
+                "finalizers": ["acme.cert-manager.io/finalizer"]
+            }
+        });
+        let (code, body) = with_request_context(None, Some("application/apply-patch+yaml"), || {
+            store.handle(
+                "PATCH",
+                &format!("{path}?fieldManager=cert-manager-challenges&force=true"),
+                add.to_string().as_bytes(),
+            )
+        });
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let added: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            added["metadata"]["finalizers"],
+            json!(["acme.cert-manager.io/finalizer"])
+        );
+        assert_eq!(added["data"]["k"], "v");
+        assert!(added["metadata"]["managedFields"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|e| {
+                e["manager"] == "cert-manager-challenges" && e["operation"] == "Apply"
+            })));
+
+        // cert-manager WithFinalizers() with no args omits metadata.finalizers.
+        let clear = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "ssa-finalizer"}
+        });
+        let (code, body) = with_request_context(None, Some("application/apply-patch+yaml"), || {
+            store.handle(
+                "PATCH",
+                &format!("{path}?fieldManager=cert-manager-challenges&force=true"),
+                clear.to_string().as_bytes(),
+            )
+        });
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let cleared: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            cleared["metadata"]["finalizers"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true),
+            "{}",
+            cleared["metadata"]["finalizers"]
+        );
+        assert_eq!(cleared["data"]["k"], "v");
+    }
+
+    #[test]
+    fn update_keeps_uid_status_and_delete_honors_finalizers() {
+        let store = Store::default();
+        let path = "/api/v1/namespaces/default/configmaps/uid-status";
+        let (code, created) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"uid-status","namespace":"default","finalizers":["example.com/hold"]},"data":{"k":"1"}}"#,
+        );
+        assert_eq!(code, 201);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        let uid = created["metadata"]["uid"].as_str().unwrap().to_string();
+        let ts = created["metadata"]["creationTimestamp"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (code, updated) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"uid-status","namespace":"default","uid":"rewritten","creationTimestamp":"2000-01-01T00:00:00Z","finalizers":["example.com/hold"]},"data":{"k":"2"}}"#,
+        );
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&updated));
+        let updated: Value = serde_json::from_slice(&updated).unwrap();
+        assert_eq!(updated["metadata"]["uid"], uid);
+        assert_eq!(updated["metadata"]["creationTimestamp"], ts);
+        assert_eq!(updated["data"]["k"], "2");
+
+        let (code, deleting) = store.handle("DELETE", path, b"");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&deleting));
+        let deleting: Value = serde_json::from_slice(&deleting).unwrap();
+        assert!(deleting["metadata"]["deletionTimestamp"].as_str().is_some());
+        let (code, still) = store.handle("GET", path, b"");
+        assert_eq!(code, 200);
+        let still: Value = serde_json::from_slice(&still).unwrap();
+        assert_eq!(still["metadata"]["finalizers"], json!(["example.com/hold"]));
+
+        let (code, _) = with_request_context(None, Some("application/merge-patch+json"), || {
+            store.handle("PATCH", path, br#"{"metadata":{"finalizers":[]}}"#)
+        });
+        assert_eq!(code, 200);
+        let (code, _) = store.handle("GET", path, b"");
+        assert_eq!(code, 404);
+    }
+
+    #[test]
+    fn put_without_status_keeps_stored_status() {
+        let store = Store::default();
+        let path = "/api/v1/nodes/ssa-node-status";
+        let (code, _) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"ssa-node-status"},"status":{"phase":"Ready"}}"#,
+        );
+        assert_eq!(code, 201);
+        let (code, body) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"ssa-node-status"},"spec":{"unschedulable":true}}"#,
+        );
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["status"]["phase"], "Ready");
+        assert_eq!(body["spec"]["unschedulable"], true);
     }
 
     #[test]
@@ -7495,6 +8277,34 @@ mod tests {
             "body gracePeriodSeconds=0 deletes at once"
         );
 
+        let held = json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "held", "finalizers": ["example.com/hold"]},
+            "spec": {"nodeName": "wk-1", "containers": [{"name": "c", "image": "busybox"}]}});
+        assert_eq!(
+            store
+                .handle(
+                    "POST",
+                    "/api/v1/namespaces/default/pods",
+                    held.to_string().as_bytes()
+                )
+                .0,
+            201
+        );
+        assert_eq!(
+            store
+                .handle("DELETE", "/api/v1/namespaces/default/pods/held", force)
+                .0,
+            200
+        );
+        let (code, held_pod) = get("held");
+        assert_eq!(code, 200, "force delete still waits on pod finalizers");
+        let held_pod: Value = serde_json::from_slice(&held_pod).unwrap();
+        assert!(held_pod["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(
+            held_pod["metadata"]["finalizers"],
+            json!(["example.com/hold"])
+        );
+
         create("unbound", "");
         assert_eq!(
             store
@@ -7527,6 +8337,55 @@ mod tests {
         );
         assert_eq!(requested_grace("", br#"{"gracePeriodSeconds":3}"#), Some(3));
         assert_eq!(requested_grace("", b""), None);
+    }
+
+    #[test]
+    fn pod_create_defaults_grace_and_not_ready_tolerations() {
+        let store = Store::default();
+        let (code, body) = store.handle(
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            br#"{"metadata":{"name":"defaults"},"spec":{"containers":[{"name":"c","image":"busybox"}]}}"#,
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let pod: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(pod["spec"]["terminationGracePeriodSeconds"], 30);
+        assert_eq!(pod["spec"]["restartPolicy"], "Always");
+        let keys: Vec<_> = pod["spec"]["tolerations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["key"].as_str())
+            .collect();
+        assert!(keys.contains(&"node.kubernetes.io/not-ready"));
+        assert!(keys.contains(&"node.kubernetes.io/unreachable"));
+    }
+
+    #[test]
+    fn node_put_keeps_unmentioned_conditions() {
+        let store = Store::default();
+        let path = "/api/v1/nodes/cond-node";
+        let (code, _) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"cond-node"},"status":{"conditions":[{"type":"Ready","status":"True"},{"type":"NetworkUnavailable","status":"False"}]}}"#,
+        );
+        assert_eq!(code, 201);
+        let (code, body) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"cond-node"},"status":{"conditions":[{"type":"Ready","status":"True","lastHeartbeatTime":"2026-12-31T12:00:00Z"}]}}"#,
+        );
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let types: Vec<_> = body["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["type"].as_str())
+            .collect();
+        assert!(types.contains(&"Ready"));
+        assert!(types.contains(&"NetworkUnavailable"));
     }
 
     #[test]

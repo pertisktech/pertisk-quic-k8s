@@ -84,6 +84,10 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
         eprintln!("storage controller: {err}");
         0
     });
+    let node_updates = ensure_node_lifecycle(client).unwrap_or_else(|err| {
+        eprintln!("node controller: {err}");
+        0
+    });
     let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs, &all_nodes)
         .unwrap_or(0);
     let hpas = crate::hpa::ensure_hpas(client).unwrap_or_else(|err| {
@@ -96,7 +100,7 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
         0
     });
     Ok(format!(
-        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {hpas} hpas, {cronjobs} cronjobs, {root_ca} root-ca configmaps"
+        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {node_updates} node updates, {hpas} hpas, {cronjobs} cronjobs, {root_ca} root-ca configmaps"
     ))
 }
 
@@ -207,7 +211,10 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
     }
     let mut pending_pods: Vec<Value> = pods
         .into_iter()
-        .filter(|p| p["spec"]["nodeName"].as_str().unwrap_or("").is_empty())
+        .filter(|p| {
+            p["spec"]["nodeName"].as_str().unwrap_or("").is_empty()
+                && p["metadata"]["deletionTimestamp"].is_null()
+        })
         .collect();
     pending_pods.sort_by(|a, b| pc_value(b).cmp(&pc_value(a)));
     let mut bound = Vec::new();
@@ -562,10 +569,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
         let name = pod["metadata"]["name"].as_str().unwrap_or("pod").to_string();
         if pod["metadata"]["deletionTimestamp"].is_string() {
-            crate::cri::stop_pod(&ns, &name);
-            // Containers are down: finish the graceful delete like upstream's kubelet.
-            let path = format!("/api/v1/namespaces/{ns}/pods/{name}?gracePeriodSeconds=0");
-            let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+            finish_terminating_pod(client, &pod, &ns, &name);
             continue;
         }
         let phase_running = pod["status"]["phase"].as_str() == Some("Running")
@@ -826,13 +830,19 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         }
         pod["status"]["hostIPs"] = json!(host_ips);
         pod["status"]["startTime"] = json!(started_at);
-        pod["status"]["qosClass"] = json!("BestEffort");
-        pod["status"]["conditions"] = json!([
-            {"type": "Initialized", "status": "True"},
-            {"type": "Ready", "status": ready_str},
-            {"type": "ContainersReady", "status": ready_str},
-            {"type": "PodScheduled", "status": "True"}
-        ]);
+        pod["status"]["qosClass"] = json!(pod_qos_class(&pod));
+        let previous_conditions = pod["status"]["conditions"].clone();
+        let now = crate::store::now_rfc3339();
+        pod["status"]["conditions"] = stamp_condition_times(
+            &previous_conditions,
+            json!([
+                {"type": "Initialized", "status": "True"},
+                {"type": "Ready", "status": ready_str},
+                {"type": "ContainersReady", "status": ready_str},
+                {"type": "PodScheduled", "status": "True"}
+            ]),
+            &now,
+        );
         pod["status"]["containerStatuses"] = json!(container_statuses);
         if !already && start_error.is_none() {
             running += 1;
@@ -1559,14 +1569,16 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
                 "kubectl.kubernetes.io/restartedAt": restarted_at
             });
         }
+        let mut spec = pod_spec_from_template(
+            &daemonset["spec"]["template"]["spec"],
+            Some(node),
+        );
+        add_daemonset_tolerations(&mut spec);
         let pod = json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": metadata,
-            "spec": pod_spec_from_template(
-                &daemonset["spec"]["template"]["spec"],
-                Some(node),
-            ),
+            "spec": spec,
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
@@ -1849,7 +1861,364 @@ fn ensure_garbage_collection(
             deleted += 1;
         }
     }
+    deleted += force_complete_expired_terminating(client, &pods);
     Ok(deleted)
+}
+
+/// Seconds left in `deletionGracePeriodSeconds`, negative once the grace expired.
+pub(crate) fn remaining_termination_secs(pod: &Value, now: u64) -> i64 {
+    let Some(ts) = pod["metadata"]["deletionTimestamp"].as_str() else {
+        return 0;
+    };
+    let Some(start) = crate::kubectl::parse_rfc3339_secs(ts) else {
+        return 0;
+    };
+    let grace = pod["metadata"]["deletionGracePeriodSeconds"]
+        .as_i64()
+        .or_else(|| pod["spec"]["terminationGracePeriodSeconds"].as_i64())
+        .unwrap_or(30)
+        .max(0);
+    grace - now.saturating_sub(start) as i64
+}
+
+fn finish_terminating_pod(client: &Client, pod: &Value, ns: &str, name: &str) {
+    let now = crate::kubelet_sync::unix_now();
+    let remaining = remaining_termination_secs(pod, now);
+    if remaining > 0 && crate::cri::pod_runtime_present(ns, name) {
+        begin_graceful_stop(ns, name, remaining);
+        return;
+    }
+    crate::cri::stop_pod(ns, name);
+    let path = format!("/api/v1/namespaces/{ns}/pods/{name}?gracePeriodSeconds=0");
+    let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+}
+
+fn begin_graceful_stop(ns: &str, name: &str, timeout_secs: i64) {
+    static KILLING: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    let key = format!("{ns}/{name}");
+    {
+        let mut guard = KILLING.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(HashSet::new);
+        if !set.insert(key.clone()) {
+            return;
+        }
+    }
+    let ns = ns.to_string();
+    let name = name.to_string();
+    std::thread::spawn(move || {
+        crate::cri::stop_pod_grace(&ns, &name, timeout_secs);
+        let mut guard = KILLING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_mut() {
+            set.remove(&format!("{ns}/{name}"));
+        }
+    });
+}
+
+fn force_complete_expired_terminating(client: &Client, pods: &[Value]) -> usize {
+    let now = crate::kubelet_sync::unix_now();
+    let mut deleted = 0usize;
+    for pod in pods {
+        if pod["metadata"]["deletionTimestamp"].as_str().is_none() {
+            continue;
+        }
+        // Give the kubelet 15s after grace to confirm the containers are gone.
+        if remaining_termination_secs(pod, now) > -15 {
+            continue;
+        }
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+        let name = pod["metadata"]["name"].as_str().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let path = format!("/api/v1/namespaces/{ns}/pods/{name}?gracePeriodSeconds=0");
+        if matches!(
+            client.request("DELETE", &path, &[], std::time::Duration::from_secs(5)),
+            Ok((code, _)) if code < 300
+        ) {
+            eprintln!("pod gc: force-deleted {ns}/{name}: termination grace expired");
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+fn stamp_condition_times(previous: &Value, next: Value, now: &str) -> Value {
+    let mut out = Vec::new();
+    for mut cond in next.as_array().cloned().unwrap_or_default() {
+        let typ = cond["type"].as_str().unwrap_or("").to_string();
+        let status = cond["status"].as_str().unwrap_or("").to_string();
+        let kept = previous
+            .as_array()
+            .and_then(|conds| conds.iter().find(|c| c["type"] == typ && c["status"] == status));
+        let transition = kept
+            .and_then(|c| c["lastTransitionTime"].as_str())
+            .unwrap_or(now);
+        cond["lastTransitionTime"] = json!(transition);
+        out.push(cond);
+    }
+    json!(out)
+}
+
+fn pod_qos_class(pod: &Value) -> &'static str {
+    let Some(containers) = pod["spec"]["containers"].as_array() else {
+        return "BestEffort";
+    };
+    if containers.is_empty() {
+        return "BestEffort";
+    }
+    let mut guaranteed = true;
+    let mut any = false;
+    for c in containers {
+        let req = &c["resources"]["requests"];
+        let lim = &c["resources"]["limits"];
+        let req_cpu = req["cpu"].as_str();
+        let req_mem = req["memory"].as_str();
+        let lim_cpu = lim["cpu"].as_str();
+        let lim_mem = lim["memory"].as_str();
+        if req_cpu.is_some() || req_mem.is_some() || lim_cpu.is_some() || lim_mem.is_some() {
+            any = true;
+        }
+        if req_cpu != lim_cpu || req_mem != lim_mem || req_cpu.is_none() || req_mem.is_none() {
+            guaranteed = false;
+        }
+    }
+    if guaranteed {
+        "Guaranteed"
+    } else if any {
+        "Burstable"
+    } else {
+        "BestEffort"
+    }
+}
+
+fn add_daemonset_tolerations(spec: &mut Value) {
+    let mut tols = spec["tolerations"].as_array().cloned().unwrap_or_default();
+    for key in [
+        "node.kubernetes.io/not-ready",
+        "node.kubernetes.io/unreachable",
+        "node.kubernetes.io/memory-pressure",
+        "node.kubernetes.io/disk-pressure",
+        "node.kubernetes.io/pid-pressure",
+        "node.kubernetes.io/unschedulable",
+    ] {
+        let already = tols.iter().any(|tol| {
+            tol["key"].as_str() == Some(key)
+                || (tol["operator"].as_str() == Some("Exists")
+                    && tol["key"].as_str().unwrap_or("").is_empty())
+        });
+        if already {
+            continue;
+        }
+        tols.push(json!({"key": key, "operator": "Exists"}));
+    }
+    spec["tolerations"] = json!(tols);
+}
+
+/// Node monitor grace: mark Ready Unknown when the kubelet heartbeat is stale.
+const NODE_MONITOR_GRACE_SECS: u64 = 40;
+
+fn node_last_heartbeat(node: &Value, leases: &[Value]) -> Option<u64> {
+    node["status"]["conditions"]
+        .as_array()
+        .and_then(|conds| {
+            conds.iter().find(|c| c["type"] == "Ready").and_then(|c| {
+                c["lastHeartbeatTime"]
+                    .as_str()
+                    .and_then(crate::kubectl::parse_rfc3339_secs)
+            })
+        })
+        .or_else(|| {
+            let name = node["metadata"]["name"].as_str()?;
+            leases.iter().find_map(|lease| {
+                (lease["metadata"]["name"].as_str() == Some(name))
+                    .then(|| {
+                        lease["spec"]["renewTime"]
+                            .as_str()
+                            .and_then(crate::kubectl::parse_rfc3339_secs)
+                    })
+                    .flatten()
+            })
+        })
+}
+
+pub(crate) fn node_heartbeat_stale(node: &Value, leases: &[Value], now: u64) -> bool {
+    node_last_heartbeat(node, leases).is_some_and(|hb| now.saturating_sub(hb) > NODE_MONITOR_GRACE_SECS)
+}
+
+fn ensure_node_lifecycle(client: &Client) -> Result<usize, ApiError> {
+    let nodes = list_items(client, "/api/v1/nodes")?;
+    let leases = list_items(
+        client,
+        "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases",
+    )
+    .unwrap_or_default();
+    let pods = list_items(client, "/api/v1/pods")?;
+    let now = crate::kubelet_sync::unix_now();
+    let now_rfc = crate::store::now_rfc3339();
+    let mut updates = 0usize;
+    for node in &nodes {
+        let Some(name) = node["metadata"]["name"].as_str() else {
+            continue;
+        };
+        let stale = node_heartbeat_stale(node, &leases, now);
+        let ready = node["status"]["conditions"]
+            .as_array()
+            .and_then(|c| c.iter().find(|cond| cond["type"] == "Ready"))
+            .and_then(|c| c["status"].as_str())
+            .unwrap_or("Unknown");
+        if stale && ready != "Unknown" {
+            let _ = client.patch_json(
+                &format!("/api/v1/nodes/{name}/status"),
+                &json!({
+                    "status": {
+                        "conditions": [{
+                            "type": "Ready",
+                            "status": "Unknown",
+                            "reason": "NodeStatusUnknown",
+                            "message": "Kubelet stopped posting node status.",
+                            "lastHeartbeatTime": node["status"]["conditions"]
+                                .as_array()
+                                .and_then(|c| c.iter().find(|cond| cond["type"] == "Ready"))
+                                .and_then(|c| c["lastHeartbeatTime"].as_str())
+                                .unwrap_or(now_rfc.as_str()),
+                            "lastTransitionTime": now_rfc
+                        }]
+                    }
+                }),
+            );
+            updates += 1;
+        }
+        let want_unreachable = stale || ready == "Unknown";
+        let want_not_ready = !stale && ready == "False";
+        if sync_node_lifecycle_taints(client, node, want_not_ready, want_unreachable, &now_rfc)? {
+            updates += 1;
+        }
+        let taints = client
+            .get_json(&format!("/api/v1/nodes/{name}"))
+            .ok()
+            .map(|n| n["spec"]["taints"].clone())
+            .unwrap_or_else(|| node["spec"]["taints"].clone());
+        for pod in &pods {
+            if pod["spec"]["nodeName"].as_str() != Some(name) {
+                continue;
+            }
+            if pod["metadata"]["deletionTimestamp"].is_string() {
+                continue;
+            }
+            if !no_execute_evicts(pod, &taints, now) {
+                continue;
+            }
+            let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+            let pname = pod["metadata"]["name"].as_str().unwrap_or("");
+            if pname.is_empty() {
+                continue;
+            }
+            let path = format!("/api/v1/namespaces/{ns}/pods/{pname}");
+            if matches!(
+                client.request("DELETE", &path, &[], std::time::Duration::from_secs(5)),
+                Ok((code, _)) if code < 300
+            ) {
+                eprintln!("taint eviction: deleted {ns}/{pname} from {name}");
+                updates += 1;
+            }
+        }
+    }
+    Ok(updates)
+}
+
+fn sync_node_lifecycle_taints(
+    client: &Client,
+    node: &Value,
+    want_not_ready: bool,
+    want_unreachable: bool,
+    now: &str,
+) -> Result<bool, ApiError> {
+    let name = node["metadata"]["name"].as_str().unwrap_or("");
+    let mut taints = node["spec"]["taints"].as_array().cloned().unwrap_or_default();
+    let before = taints.clone();
+    upsert_lifecycle_taint(&mut taints, "node.kubernetes.io/not-ready", want_not_ready, now);
+    upsert_lifecycle_taint(&mut taints, "node.kubernetes.io/unreachable", want_unreachable, now);
+    if taints == before {
+        return Ok(false);
+    }
+    client.patch_json(
+        &format!("/api/v1/nodes/{name}"),
+        &json!({"spec": {"taints": taints}}),
+    )?;
+    Ok(true)
+}
+
+fn upsert_lifecycle_taint(taints: &mut Vec<Value>, key: &str, want: bool, now: &str) {
+    let idx = taints.iter().position(|t| t["key"] == key && t["effect"] == "NoExecute");
+    match (want, idx) {
+        (true, None) => taints.push(json!({
+            "key": key,
+            "effect": "NoExecute",
+            "timeAdded": now
+        })),
+        (false, Some(i)) => {
+            taints.remove(i);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn no_execute_evicts(pod: &Value, taints: &Value, now: u64) -> bool {
+    let daemonset = pod["metadata"]["ownerReferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|o| o["kind"] == "DaemonSet");
+    let Some(taints) = taints.as_array() else {
+        return false;
+    };
+    let tols = pod["spec"]["tolerations"].as_array();
+    for taint in taints {
+        if taint["effect"].as_str() != Some("NoExecute") {
+            continue;
+        }
+        let key = taint["key"].as_str().unwrap_or("");
+        let value = taint["value"].as_str().unwrap_or("");
+        if daemonset
+            && matches!(
+                key,
+                "node.kubernetes.io/not-ready" | "node.kubernetes.io/unreachable"
+            )
+        {
+            continue;
+        }
+        let matched = tols.and_then(|list| {
+            list.iter().find(|tol| {
+                let effect = tol["effect"].as_str().unwrap_or("");
+                if !effect.is_empty() && effect != "NoExecute" {
+                    return false;
+                }
+                let op = tol["operator"].as_str().unwrap_or("Equal");
+                let tol_key = tol["key"].as_str().unwrap_or("");
+                if op == "Exists" {
+                    tol_key.is_empty() || tol_key == key
+                } else {
+                    tol_key == key && tol["value"].as_str().unwrap_or("") == value
+                }
+            })
+        });
+        match matched {
+            None => return true,
+            Some(tol) => {
+                let Some(seconds) = tol["tolerationSeconds"].as_i64() else {
+                    continue;
+                };
+                let added = taint["timeAdded"]
+                    .as_str()
+                    .and_then(crate::kubectl::parse_rfc3339_secs)
+                    .unwrap_or(now);
+                if now.saturating_sub(added) as i64 >= seconds {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Pods at ordinals at or above their owner's `spec.replicas`. Deployments
@@ -2515,6 +2884,68 @@ mod tests {
         orphaned_pods(&pods, &nodes, &mut seen, later);
         assert!(orphaned_pods(&pods, &back, &mut seen, later).is_empty());
         assert!(seen.is_empty(), "node came back: quarantine resets");
+    }
+
+    #[test]
+    fn terminating_pod_honors_remaining_grace() {
+        let pod = json!({
+            "metadata": {
+                "deletionTimestamp": "2026-12-31T12:00:00Z",
+                "deletionGracePeriodSeconds": 30
+            }
+        });
+        let start = crate::kubectl::parse_rfc3339_secs("2026-12-31T12:00:00Z").unwrap();
+        assert_eq!(remaining_termination_secs(&pod, start), 30);
+        assert_eq!(remaining_termination_secs(&pod, start + 10), 20);
+        assert_eq!(remaining_termination_secs(&pod, start + 30), 0);
+        assert!(remaining_termination_secs(&pod, start + 40) < 0);
+    }
+
+    #[test]
+    fn stale_heartbeat_marks_node_unknown() {
+        let fresh = json!({
+            "metadata": {"name": "wk-1"},
+            "status": {"conditions": [{
+                "type": "Ready",
+                "status": "True",
+                "lastHeartbeatTime": "2026-12-31T12:00:00Z"
+            }]}
+        });
+        let now = crate::kubectl::parse_rfc3339_secs("2026-12-31T12:00:30Z").unwrap();
+        assert!(!node_heartbeat_stale(&fresh, &[], now));
+        let later = crate::kubectl::parse_rfc3339_secs("2026-12-31T12:00:41Z").unwrap();
+        assert!(node_heartbeat_stale(&fresh, &[], later));
+        let legacy = json!({
+            "metadata": {"name": "wk-1"},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        assert!(
+            !node_heartbeat_stale(&legacy, &[], later),
+            "nodes without a heartbeat stay compatible until kubelets upgrade"
+        );
+    }
+
+    #[test]
+    fn not_ready_taint_evicts_after_toleration_seconds() {
+        let taints = json!([{
+            "key": "node.kubernetes.io/not-ready",
+            "effect": "NoExecute",
+            "timeAdded": "2026-12-31T12:00:00Z"
+        }]);
+        let pod = json!({"spec": {"tolerations": [{
+            "key": "node.kubernetes.io/not-ready",
+            "operator": "Exists",
+            "effect": "NoExecute",
+            "tolerationSeconds": 300
+        }]}});
+        let start = crate::kubectl::parse_rfc3339_secs("2026-12-31T12:00:00Z").unwrap();
+        assert!(!no_execute_evicts(&pod, &taints, start + 299));
+        assert!(no_execute_evicts(&pod, &taints, start + 300));
+        let ds = json!({"spec": {"tolerations": [{
+            "key": "node.kubernetes.io/not-ready",
+            "operator": "Exists"
+        }]}});
+        assert!(!no_execute_evicts(&ds, &taints, start + 10_000));
     }
 
     #[test]

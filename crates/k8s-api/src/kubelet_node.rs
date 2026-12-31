@@ -30,14 +30,18 @@ static SERVING: OnceLock<Arc<ServingCert>> = OnceLock::new();
 pub(crate) struct ServingCert(RwLock<Arc<rustls::sign::CertifiedKey>>);
 
 impl rustls::server::ResolvesServerCert for ServingCert {
-    fn resolve(&self, _hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+    fn resolve(
+        &self,
+        _hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         Some(self.0.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
 }
 
 fn certified_key(cert_pem: &str, key_pem: &str) -> Result<rustls::sign::CertifiedKey, ApiError> {
     install_crypto();
-    let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&load_key(key_pem)?).map_err(ApiError::message)?;
+    let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&load_key(key_pem)?)
+        .map_err(ApiError::message)?;
     Ok(rustls::sign::CertifiedKey::new(load_certs(cert_pem)?, key))
 }
 
@@ -55,7 +59,9 @@ pub(crate) fn init(root: &Path, cert_pem: &str, key_pem: &str) -> Result<(), Api
 }
 
 pub(crate) fn serving_resolver() -> Option<Arc<dyn rustls::server::ResolvesServerCert>> {
-    SERVING.get().map(|slot| slot.clone() as Arc<dyn rustls::server::ResolvesServerCert>)
+    SERVING
+        .get()
+        .map(|slot| slot.clone() as Arc<dyn rustls::server::ResolvesServerCert>)
 }
 
 /// Make `pki/kubelet-serving.crt` name this node and its IPs (join-time
@@ -85,7 +91,8 @@ pub(crate) fn ensure_serving_cert(root: &Path, client: &Client, node: &str, ips:
         write_file(&root.join("pki/kubelet-serving.key"), &key, 0o600)?;
         write_file(&crt_path, &cert, 0o644)?;
         if let Some(slot) = SERVING.get() {
-            *slot.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(certified_key(&cert, &key)?);
+            *slot.0.write().unwrap_or_else(|e| e.into_inner()) =
+                Arc::new(certified_key(&cert, &key)?);
         }
         Ok(())
     });
@@ -93,7 +100,10 @@ pub(crate) fn ensure_serving_cert(root: &Path, client: &Client, node: &str, ips:
     match result {
         Ok(()) => {
             *last = None;
-            println!("kubelet serving certificate now names {node} and {}", join_ips(ips));
+            println!(
+                "kubelet serving certificate now names {node} and {}",
+                join_ips(ips)
+            );
         }
         Err(err) => {
             *last = Some(Instant::now());
@@ -103,23 +113,31 @@ pub(crate) fn ensure_serving_cert(root: &Path, client: &Client, node: &str, ips:
 }
 
 fn join_ips(ips: &[IpAddr]) -> String {
-    ips.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ")
+    ips.iter()
+        .map(IpAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn request_serving_cert(client: &Client) -> Result<(String, String), ApiError> {
     let (_, response) = client.post_json(SERVING_PATH, &json!({}))?;
     match (response["cert"].as_str(), response["key"].as_str()) {
         (Some(cert), Some(key)) => Ok((cert.to_string(), key.to_string())),
-        _ => Err(ApiError::message("apiserver returned no serving certificate")),
+        _ => Err(ApiError::message(
+            "apiserver returned no serving certificate",
+        )),
     }
 }
 
 fn write_file(path: &Path, text: &str, mode: u32) -> Result<(), ApiError> {
     use std::os::unix::fs::PermissionsExt;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).map_err(|err| ApiError::message(format!("write {}: {err}", tmp.display())))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(ApiError::message)?;
-    std::fs::rename(&tmp, path).map_err(|err| ApiError::message(format!("rename {}: {err}", path.display())))
+    std::fs::write(&tmp, text)
+        .map_err(|err| ApiError::message(format!("write {}: {err}", tmp.display())))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+        .map_err(ApiError::message)?;
+    std::fs::rename(&tmp, path)
+        .map_err(|err| ApiError::message(format!("rename {}: {err}", path.display())))
 }
 
 /// Whether the PEM certificate's SANs include `node` and every IP.
@@ -140,8 +158,12 @@ fn covers(pem: &str, node: &str, ips: &[IpAddr]) -> bool {
         match name {
             GeneralName::DNSName(name) => dns.push(name.to_string()),
             GeneralName::IPAddress(bytes) => match bytes.len() {
-                4 => addrs.push(IpAddr::from(<[u8; 4]>::try_from(*bytes).unwrap_or_default())),
-                16 => addrs.push(IpAddr::from(<[u8; 16]>::try_from(*bytes).unwrap_or_default())),
+                4 => addrs.push(IpAddr::from(
+                    <[u8; 4]>::try_from(*bytes).unwrap_or_default(),
+                )),
+                16 => addrs.push(IpAddr::from(
+                    <[u8; 16]>::try_from(*bytes).unwrap_or_default(),
+                )),
                 _ => {}
             },
             _ => {}
@@ -167,7 +189,8 @@ pub(crate) async fn handle(
         return Some((405, "text/plain", b"method not allowed\n".to_vec()));
     }
     let token = token.map(str::to_string);
-    let served = tokio::task::spawn_blocking(move || serve(&root, subresource, cert_user, token)).await;
+    let served =
+        tokio::task::spawn_blocking(move || serve(&root, subresource, cert_user, token)).await;
     Some(served.unwrap_or_else(|err| (500, "text/plain", format!("{err}\n").into_bytes())))
 }
 
@@ -179,16 +202,32 @@ fn serve(
 ) -> (u16, &'static str, Vec<u8>) {
     let (client, node) = match api(root) {
         Ok(found) => found,
-        Err(err) => return (503, "text/plain", format!("kubelet has no API client: {err}\n").into_bytes()),
+        Err(err) => {
+            return (
+                503,
+                "text/plain",
+                format!("kubelet has no API client: {err}\n").into_bytes(),
+            )
+        }
     };
-    if let Err((status, message)) = authorize(&client, &node, subresource, cert_user, token.as_deref()) {
+    if let Err((status, message)) =
+        authorize(&client, &node, subresource, cert_user, token.as_deref())
+    {
         return (status, "text/plain", format!("{message}\n").into_bytes());
     }
     let pods = node_pods(&client, &node);
     let samples = crate::cri::container_samples().unwrap_or_default();
     match subresource {
-        "metrics" => (200, PROMETHEUS_TEXT, resource_metrics(&pods, &samples, unix_millis()).into_bytes()),
-        _ => (200, "application/json", serde_json::to_vec(&summary(&node, &pods, &samples)).unwrap_or_default()),
+        "metrics" => (
+            200,
+            PROMETHEUS_TEXT,
+            resource_metrics(&pods, &samples, unix_millis()).into_bytes(),
+        ),
+        _ => (
+            200,
+            "application/json",
+            serde_json::to_vec(&summary(&node, &pods, &samples)).unwrap_or_default(),
+        ),
     }
 }
 
@@ -200,7 +239,8 @@ fn api(root: &Path) -> Result<(Client, String), ApiError> {
         return Ok(found.clone());
     }
     let path = root.join("kubelet.conf");
-    let text = std::fs::read_to_string(&path).map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))?;
     let node = crate::kubeconfig::Kubeconfig::parse(&text)?
         .node_name()
         .ok_or_else(|| ApiError::message("kubelet.conf user is not system:node:<name>"))?;
@@ -225,7 +265,10 @@ fn authorize(
         (Some((name, groups)), _) => format!("cert|{name}|{}|{subresource}", groups.join(",")),
         (None, Some(token)) => {
             use sha2::Digest;
-            format!("token|{:x}|{subresource}", sha2::Sha256::digest(token.as_bytes()))
+            format!(
+                "token|{:x}|{subresource}",
+                sha2::Sha256::digest(token.as_bytes())
+            )
         }
         (None, None) => return Err((401, "Unauthorized".into())),
     };
@@ -252,7 +295,8 @@ fn decide(
     cert_user: Option<(String, Vec<String>)>,
     token: Option<&str>,
 ) -> Decision {
-    let unavailable = |err: ApiError| (503, format!("kubelet could not reach the apiserver: {err}"));
+    let unavailable =
+        |err: ApiError| (503, format!("kubelet could not reach the apiserver: {err}"));
     let (username, groups) = match (cert_user, token) {
         (Some(user), _) => user,
         (None, Some(token)) => {
@@ -288,21 +332,28 @@ fn decide(
         },
     });
     let (_, reviewed) = client
-        .post_json("/apis/authorization.k8s.io/v1/subjectaccessreviews", &review)
+        .post_json(
+            "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+            &review,
+        )
         .map_err(unavailable)?;
     if reviewed["status"]["allowed"].as_bool() == Some(true) {
         Ok(())
     } else {
         Err((
             403,
-            format!("Forbidden (user={username}, verb=get, resource=nodes, subresource={subresource})"),
+            format!(
+                "Forbidden (user={username}, verb=get, resource=nodes, subresource={subresource})"
+            ),
         ))
     }
 }
 
 fn node_pods(client: &Client, node: &str) -> Vec<Value> {
     client
-        .get_json(&format!("/api/v1/pods?fieldSelector=spec.nodeName%3D{node}"))
+        .get_json(&format!(
+            "/api/v1/pods?fieldSelector=spec.nodeName%3D{node}"
+        ))
         .ok()
         .and_then(|list| list["items"].as_array().cloned())
         .unwrap_or_default()
@@ -330,7 +381,12 @@ fn pod_containers<'a>(
         let namespace = pod["metadata"]["namespace"].as_str().unwrap_or("default");
         let name = pod["metadata"]["name"].as_str().unwrap_or("");
         let uid = pod["metadata"]["uid"].as_str().unwrap_or("");
-        for (index, container) in pod["spec"]["containers"].as_array().into_iter().flatten().enumerate() {
+        for (index, container) in pod["spec"]["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             let container = container["name"].as_str().unwrap_or("app");
             let runtime_name = crate::cri::app_container_name(namespace, name, index, container);
             let Some(sample) = samples.get(&runtime_name) else {
@@ -343,7 +399,14 @@ fn pod_containers<'a>(
                 .find(|status| status["name"].as_str() == Some(container))
                 .and_then(|status| status["state"]["running"]["startedAt"].as_str())
                 .and_then(crate::kubectl::parse_rfc3339_secs);
-            out.push(PodContainer { namespace, pod: name, uid, container, started, sample });
+            out.push(PodContainer {
+                namespace,
+                pod: name,
+                uid,
+                container,
+                started,
+                sample,
+            });
         }
     }
     out
@@ -360,7 +423,9 @@ fn unix_millis() -> u64 {
 fn node_cpu_seconds() -> f64 {
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let ticks = if ticks > 0 { ticks as f64 } else { 100.0 };
-    crate::kubelet_sync::sample_proc_stat().map(|(busy, _)| busy as f64 / ticks).unwrap_or(0.0)
+    crate::kubelet_sync::sample_proc_stat()
+        .map(|(busy, _)| busy as f64 / ticks)
+        .unwrap_or(0.0)
 }
 
 /// Upstream's `/metrics/resource` series, with millisecond timestamps.
@@ -374,30 +439,85 @@ fn resource_metrics(
         0 => now_ms,
         ms => ms,
     };
-    let labels = |c: &PodContainer| format!(r#"container="{}",namespace="{}",pod="{}""#, c.container, c.namespace, c.pod);
+    let labels = |c: &PodContainer| {
+        format!(
+            r#"container="{}",namespace="{}",pod="{}""#,
+            c.container, c.namespace, c.pod
+        )
+    };
     let section = |name: &str, kind: &str, help: &str, text: &mut String| {
         let _ = writeln!(text, "# HELP {name} [STABLE] {help}\n# TYPE {name} {kind}");
     };
     let mut text = String::new();
-    section("container_cpu_usage_seconds_total", "counter", "Cumulative cpu time consumed by the container in core-seconds", &mut text);
+    section(
+        "container_cpu_usage_seconds_total",
+        "counter",
+        "Cumulative cpu time consumed by the container in core-seconds",
+        &mut text,
+    );
     for c in &containers {
-        let _ = writeln!(text, "container_cpu_usage_seconds_total{{{}}} {} {}", labels(c), c.sample.cpu_core_nanos as f64 / 1e9, at(c.sample));
+        let _ = writeln!(
+            text,
+            "container_cpu_usage_seconds_total{{{}}} {} {}",
+            labels(c),
+            c.sample.cpu_core_nanos as f64 / 1e9,
+            at(c.sample)
+        );
     }
-    section("container_memory_working_set_bytes", "gauge", "Current working set of the container in bytes", &mut text);
+    section(
+        "container_memory_working_set_bytes",
+        "gauge",
+        "Current working set of the container in bytes",
+        &mut text,
+    );
     for c in &containers {
-        let _ = writeln!(text, "container_memory_working_set_bytes{{{}}} {} {}", labels(c), c.sample.working_set_bytes, at(c.sample));
+        let _ = writeln!(
+            text,
+            "container_memory_working_set_bytes{{{}}} {} {}",
+            labels(c),
+            c.sample.working_set_bytes,
+            at(c.sample)
+        );
     }
-    section("container_start_time_seconds", "gauge", "Start time of the container since unix epoch in seconds", &mut text);
+    section(
+        "container_start_time_seconds",
+        "gauge",
+        "Start time of the container since unix epoch in seconds",
+        &mut text,
+    );
     for c in &containers {
         if let Some(started) = c.started {
-            let _ = writeln!(text, "container_start_time_seconds{{{}}} {started} {}", labels(c), at(c.sample));
+            let _ = writeln!(
+                text,
+                "container_start_time_seconds{{{}}} {started} {}",
+                labels(c),
+                at(c.sample)
+            );
         }
     }
     let (working_set_ki, _) = crate::kubelet_sync::host_memory_ki();
-    section("node_cpu_usage_seconds_total", "counter", "Cumulative cpu time consumed by the node in core-seconds", &mut text);
-    let _ = writeln!(text, "node_cpu_usage_seconds_total {} {now_ms}", node_cpu_seconds());
-    section("node_memory_working_set_bytes", "gauge", "Current working set of the node in bytes", &mut text);
-    let _ = writeln!(text, "node_memory_working_set_bytes {} {now_ms}", working_set_ki * 1024);
+    section(
+        "node_cpu_usage_seconds_total",
+        "counter",
+        "Cumulative cpu time consumed by the node in core-seconds",
+        &mut text,
+    );
+    let _ = writeln!(
+        text,
+        "node_cpu_usage_seconds_total {} {now_ms}",
+        node_cpu_seconds()
+    );
+    section(
+        "node_memory_working_set_bytes",
+        "gauge",
+        "Current working set of the node in bytes",
+        &mut text,
+    );
+    let _ = writeln!(
+        text,
+        "node_memory_working_set_bytes {} {now_ms}",
+        working_set_ki * 1024
+    );
     let mut pod_totals: Vec<((&str, &str), (u64, u64, u64))> = Vec::new();
     for c in &containers {
         let key = (c.namespace, c.pod);
@@ -408,27 +528,61 @@ fn resource_metrics(
                 *mem += c.sample.working_set_bytes;
                 *ts = (*ts).max(stamp);
             }
-            None => pod_totals.push((key, (c.sample.cpu_core_nanos, c.sample.working_set_bytes, stamp))),
+            None => pod_totals.push((
+                key,
+                (c.sample.cpu_core_nanos, c.sample.working_set_bytes, stamp),
+            )),
         }
     }
-    section("pod_cpu_usage_seconds_total", "counter", "Cumulative cpu time consumed by the pod in core-seconds", &mut text);
+    section(
+        "pod_cpu_usage_seconds_total",
+        "counter",
+        "Cumulative cpu time consumed by the pod in core-seconds",
+        &mut text,
+    );
     for ((namespace, pod), (cpu, _, ts)) in &pod_totals {
-        let _ = writeln!(text, r#"pod_cpu_usage_seconds_total{{namespace="{namespace}",pod="{pod}"}} {} {ts}"#, *cpu as f64 / 1e9);
+        let _ = writeln!(
+            text,
+            r#"pod_cpu_usage_seconds_total{{namespace="{namespace}",pod="{pod}"}} {} {ts}"#,
+            *cpu as f64 / 1e9
+        );
     }
-    section("pod_memory_working_set_bytes", "gauge", "Current working set of the pod in bytes", &mut text);
+    section(
+        "pod_memory_working_set_bytes",
+        "gauge",
+        "Current working set of the pod in bytes",
+        &mut text,
+    );
     for ((namespace, pod), (_, mem, ts)) in &pod_totals {
-        let _ = writeln!(text, r#"pod_memory_working_set_bytes{{namespace="{namespace}",pod="{pod}"}} {mem} {ts}"#);
+        let _ = writeln!(
+            text,
+            r#"pod_memory_working_set_bytes{{namespace="{namespace}",pod="{pod}"}} {mem} {ts}"#
+        );
     }
-    section("resource_scrape_error", "gauge", "1 if there was an error while getting container metrics, 0 otherwise", &mut text);
-    let _ = writeln!(text, "resource_scrape_error {}", u8::from(samples.is_empty() && !pods.is_empty()));
+    section(
+        "resource_scrape_error",
+        "gauge",
+        "1 if there was an error while getting container metrics, 0 otherwise",
+        &mut text,
+    );
+    let _ = writeln!(
+        text,
+        "resource_scrape_error {}",
+        u8::from(samples.is_empty() && !pods.is_empty())
+    );
     text
 }
 
 /// Upstream `/stats/summary` with the fields metrics consumers read.
-fn summary(node: &str, pods: &[Value], samples: &HashMap<String, crate::cri::ContainerSample>) -> Value {
+fn summary(
+    node: &str,
+    pods: &[Value],
+    samples: &HashMap<String, crate::cri::ContainerSample>,
+) -> Value {
     let now = crate::store::now_rfc3339();
     let (working_set_ki, available_ki) = crate::kubelet_sync::host_memory_ki();
-    let (fs_capacity, fs_used, fs_available) = crate::kubelet_sync::node_fs_bytes().unwrap_or_default();
+    let (fs_capacity, fs_used, fs_available) =
+        crate::kubelet_sync::node_fs_bytes().unwrap_or_default();
     let cpu_seconds = node_cpu_seconds();
     let mut by_pod: Vec<(&str, &str, &str, Vec<Value>, u64, u64, u64)> = Vec::new();
     for c in pod_containers(pods, samples) {
@@ -438,7 +592,10 @@ fn summary(node: &str, pods: &[Value], samples: &HashMap<String, crate::cri::Con
             "cpu": {"time": now, "usageNanoCores": c.sample.cpu_nano_cores, "usageCoreNanoSeconds": c.sample.cpu_core_nanos},
             "memory": {"time": now, "workingSetBytes": c.sample.working_set_bytes},
         });
-        match by_pod.iter_mut().find(|entry| entry.0 == c.namespace && entry.1 == c.pod) {
+        match by_pod
+            .iter_mut()
+            .find(|entry| entry.0 == c.namespace && entry.1 == c.pod)
+        {
             Some(entry) => {
                 entry.3.push(container);
                 entry.4 += c.sample.cpu_nano_cores;
@@ -493,7 +650,12 @@ mod tests {
     use crate::cri::ContainerSample;
 
     fn sample(cpu_core_nanos: u64, working_set_bytes: u64) -> ContainerSample {
-        ContainerSample { cpu_core_nanos, cpu_nano_cores: 5, working_set_bytes, timestamp_nanos: 1_700_000_000_123_000_000 }
+        ContainerSample {
+            cpu_core_nanos,
+            cpu_nano_cores: 5,
+            working_set_bytes,
+            timestamp_nanos: 1_700_000_000_123_000_000,
+        }
     }
 
     fn pods() -> Vec<Value> {
@@ -510,7 +672,10 @@ mod tests {
     fn resource_metrics_follow_upstream_series() {
         let samples = HashMap::from([
             ("k8s-apps-web-0".to_string(), sample(2_500_000_000, 1024)),
-            ("k8s-apps-web-0-sidecar".to_string(), sample(500_000_000, 512)),
+            (
+                "k8s-apps-web-0-sidecar".to_string(),
+                sample(500_000_000, 512),
+            ),
         ]);
         let text = resource_metrics(&pods(), &samples, 42);
         assert!(text.contains("# TYPE container_cpu_usage_seconds_total counter\n"));
@@ -518,8 +683,12 @@ mod tests {
         assert!(text.contains(r#"container_memory_working_set_bytes{container="sidecar",namespace="apps",pod="web-0"} 512 1700000000123"#));
         assert!(text.contains(r#"container_start_time_seconds{container="app",namespace="apps",pod="web-0"} 1798020000 "#));
         assert!(!text.contains(r#"container_start_time_seconds{container="sidecar""#));
-        assert!(text.contains(r#"pod_cpu_usage_seconds_total{namespace="apps",pod="web-0"} 3 1700000000123"#));
-        assert!(text.contains(r#"pod_memory_working_set_bytes{namespace="apps",pod="web-0"} 1536 "#));
+        assert!(text.contains(
+            r#"pod_cpu_usage_seconds_total{namespace="apps",pod="web-0"} 3 1700000000123"#
+        ));
+        assert!(
+            text.contains(r#"pod_memory_working_set_bytes{namespace="apps",pod="web-0"} 1536 "#)
+        );
         assert!(text.contains("\nnode_cpu_usage_seconds_total "));
         assert!(text.contains("\nnode_memory_working_set_bytes "));
         assert!(text.contains("\nresource_scrape_error 0\n"));
@@ -534,7 +703,10 @@ mod tests {
         let out = summary("wk-1", &pods(), &samples);
         assert_eq!(out["node"]["nodeName"], "wk-1");
         let pod = &out["pods"][0];
-        assert_eq!(pod["podRef"], json!({"name": "web-0", "namespace": "apps", "uid": "u1"}));
+        assert_eq!(
+            pod["podRef"],
+            json!({"name": "web-0", "namespace": "apps", "uid": "u1"})
+        );
         assert_eq!(pod["containers"].as_array().unwrap().len(), 2);
         assert_eq!(pod["cpu"]["usageCoreNanoSeconds"], 3_000);
         assert_eq!(pod["memory"]["workingSetBytes"], 1536);
@@ -549,10 +721,17 @@ mod tests {
         let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
         let ip: IpAddr = "10.1.1.5".parse().unwrap();
         let other: IpAddr = "10.1.1.6".parse().unwrap();
-        let (old, _) = crate::server::issue_kubelet_serving(&ca_pem, &ca_key.serialize_pem(), None, &[]).unwrap();
+        let (old, _) =
+            crate::server::issue_kubelet_serving(&ca_pem, &ca_key.serialize_pem(), None, &[])
+                .unwrap();
         assert!(!covers(&old, "wk-1", &[ip]));
-        let (cert, _) =
-            crate::server::issue_kubelet_serving(&ca_pem, &ca_key.serialize_pem(), Some("wk-1"), &[ip]).unwrap();
+        let (cert, _) = crate::server::issue_kubelet_serving(
+            &ca_pem,
+            &ca_key.serialize_pem(),
+            Some("wk-1"),
+            &[ip],
+        )
+        .unwrap();
         assert!(covers(&cert, "wk-1", &[ip]));
         assert!(!covers(&cert, "wk-2", &[ip]));
         assert!(!covers(&cert, "wk-1", &[ip, other]));

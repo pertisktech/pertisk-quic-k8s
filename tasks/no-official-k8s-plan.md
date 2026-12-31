@@ -7,7 +7,7 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 - [x] **Real container status reporting**: only report `Running` / `Ready=True` when the CRI container is actually running; surface `ImagePullBackOff`, `CreateContainerError`, and `Failed` events in `status.containerStatuses` and `Events`.
 - [x] **Pod network CNI integration**: auto-detect `/etc/cni/net.d` and use `NAMESPACE_MODE_POD` (0) when CNI is configured (falling back to `NAMESPACE_MODE_NODE` only for `hostNetwork: true` or no CNI); read real pod IP from `crictl inspectp`.
 - [x] **Probes & restart policies**: execute `livenessProbe` and `readinessProbe` (`httpGet`, `tcpSocket`), update `Ready` condition and `containerStatuses[0].ready`, and restart containers on liveness failure when `restartPolicy != Never` (incrementing `restartCount` and emitting `Unhealthy` events).
-- [x] **Graceful termination & cleanup**: stop and remove CRI containers and sandboxes (`stop_pod`) when pods have `deletionTimestamp` (initContainers + SIGTERM grace period remaining).
+- [x] **Graceful termination & cleanup**: kubelet SIGTERMs for the remaining `deletionGracePeriodSeconds`, then force-stops and finishes the delete; force-delete still waits on pod finalizers.
 - [x] **Env, Volumes & ServiceAccount projection**: pass `env`, `hostPath`, and `emptyDir` mounts plus `/var/run/secrets/kubernetes.io/serviceaccount/{namespace,ca.crt}` into CRI container configs (`configMap`/`secret`/`downwardAPI` projection remaining).
 
 ## 2. Storage & CSI Support (Priority: High)

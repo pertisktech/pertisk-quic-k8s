@@ -94,7 +94,11 @@ where
     // commands as live sessions too (stdin closed at once), which also streams
     // their output instead of returning it at exit.
     let live_command = !interactive && query.split('&').any(|kv| kv.starts_with("command="));
-    let query = if live_command { with_stdin(query) } else { query.to_string() };
+    let query = if live_command {
+        with_stdin(query)
+    } else {
+        query.to_string()
+    };
     let query = query.as_str();
 
     let open_path = format!("{path}?{query}&stream=open");
@@ -132,7 +136,12 @@ where
         let mut eof_deadline: Option<tokio::time::Instant> = None;
         let mut exited = false;
         if live_command {
-            let _ = exchange("POST".into(), format!("{}&eof=true", stream_url(stdin_id)), Vec::new()).await;
+            let _ = exchange(
+                "POST".into(),
+                format!("{}&eof=true", stream_url(stdin_id)),
+                Vec::new(),
+            )
+            .await;
         }
         loop {
             if eof_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
@@ -297,8 +306,7 @@ pub fn is_websocket_upgrade(headers: &[(String, String)]) -> bool {
             upgrade = true;
         }
         if k.eq_ignore_ascii_case("connection")
-            && v
-                .to_ascii_lowercase()
+            && v.to_ascii_lowercase()
                 .split(',')
                 .any(|p| p.trim() == "upgrade")
         {
@@ -326,7 +334,10 @@ mod tests {
             "command=sh&command=-c&stdout=true&stdin=true"
         );
         assert_eq!(with_stdin("command=ls"), "command=ls&stdin=true");
-        assert!(exec::query_flag(&with_stdin("command=ls&stdin=false"), "stdin"));
+        assert!(exec::query_flag(
+            &with_stdin("command=ls&stdin=false"),
+            "stdin"
+        ));
     }
 
     #[test]
@@ -342,7 +353,8 @@ mod tests {
     fn open_failures_are_sent_as_status() {
         let apiserver = br#"{"apiVersion":"v1","code":400,"kind":"Status","message":"pod is not running","reason":"BadRequest","status":"Failure"}"#;
         assert_eq!(open_failure(400, apiserver), apiserver.to_vec());
-        let wrapped: serde_json::Value = serde_json::from_slice(&open_failure(502, b"kubelet unreachable\n")).unwrap();
+        let wrapped: serde_json::Value =
+            serde_json::from_slice(&open_failure(502, b"kubelet unreachable\n")).unwrap();
         assert_eq!(wrapped["status"], "Failure");
         assert_eq!(wrapped["message"], "kubelet unreachable");
         assert_eq!(wrapped["code"], 502);

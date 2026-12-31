@@ -59,7 +59,9 @@ fn transport() -> quinn::TransportConfig {
     // Finite, unlike the per-request path: a pooled connection to a server
     // that vanished must fail and be replaced, not hang every later request.
     transport.max_idle_timeout(Some(
-        Duration::from_secs(30).try_into().expect("30s fits IdleTimeout"),
+        Duration::from_secs(30)
+            .try_into()
+            .expect("30s fits IdleTimeout"),
     ));
     transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
     transport
@@ -140,10 +142,17 @@ async fn checkout(
 }
 
 async fn evict(identity: &Identity<'_>, stale: &quinn::Connection) {
-    let slot = pool().lock().expect("h3 pool lock").get(&identity.key()).cloned();
+    let slot = pool()
+        .lock()
+        .expect("h3 pool lock")
+        .get(&identity.key())
+        .cloned();
     if let Some(slot) = slot {
         let mut guard = slot.lock().await;
-        if guard.as_ref().is_some_and(|p| p.connection.stable_id() == stale.stable_id()) {
+        if guard
+            .as_ref()
+            .is_some_and(|p| p.connection.stable_id() == stale.stable_id())
+        {
             *guard = None;
         }
     }
@@ -212,7 +221,16 @@ pub(crate) async fn round_trip(
     let mut last = None;
     for _ in 0..2 {
         let pooled = checkout(&identity, &tls).await?;
-        match send_once(pooled.send.clone(), identity.server_name, method, path, &body, headers).await {
+        match send_once(
+            pooled.send.clone(),
+            identity.server_name,
+            method,
+            path,
+            &body,
+            headers,
+        )
+        .await
+        {
             Ok(done) => return Ok(done),
             Err(Failure::BeforeSend(err)) => {
                 evict(&identity, &pooled.connection).await;
@@ -231,12 +249,20 @@ pub(crate) async fn round_trip(
 
 #[cfg(test)]
 pub(crate) fn pooled_connections() -> usize {
-    let slots: Vec<Slot> = pool().lock().expect("h3 pool lock").values().cloned().collect();
+    let slots: Vec<Slot> = pool()
+        .lock()
+        .expect("h3 pool lock")
+        .values()
+        .cloned()
+        .collect();
     slots
         .iter()
         .filter(|slot| {
             slot.try_lock()
-                .map(|g| g.as_ref().is_some_and(|p| p.connection.close_reason().is_none()))
+                .map(|g| {
+                    g.as_ref()
+                        .is_some_and(|p| p.connection.close_reason().is_none())
+                })
                 .unwrap_or(true)
         })
         .count()

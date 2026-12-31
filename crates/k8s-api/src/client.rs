@@ -80,9 +80,8 @@ impl Client {
         path: &std::path::Path,
         context: Option<&str>,
     ) -> Result<Self, ApiError> {
-        let text = std::fs::read_to_string(path).map_err(|err| {
-            ApiError::message(format!("read {}: {err}", path.display()))
-        })?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))?;
         let mut config = Kubeconfig::parse_with_context(&text, context)?;
         let addr = match SERVER_OVERRIDE.get() {
             Some(server) => {
@@ -115,7 +114,12 @@ impl Client {
     }
 
     /// `query` is an encoded PodLogOptions query (`container=..&tailLines=..`).
-    pub fn pod_logs_query(&self, namespace: &str, name: &str, query: &str) -> Result<Vec<u8>, ApiError> {
+    pub fn pod_logs_query(
+        &self,
+        namespace: &str,
+        name: &str,
+        query: &str,
+    ) -> Result<Vec<u8>, ApiError> {
         let mut path = format!("/api/v1/namespaces/{namespace}/pods/{name}/log");
         if !query.is_empty() {
             path.push('?');
@@ -146,9 +150,12 @@ impl Client {
             .build()
             .map_err(ApiError::message)?;
         runtime.block_on(async {
-            let mut stream = tokio::time::timeout(Duration::from_secs(10), self.open_watch_stream(&path, None, None))
-                .await
-                .map_err(|_| ApiError::Unreachable(format!("timed out talking to {}", self.addr)))??;
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.open_watch_stream(&path, None, None),
+            )
+            .await
+            .map_err(|_| ApiError::Unreachable(format!("timed out talking to {}", self.addr)))??;
             if stream.status >= 400 {
                 let body = stream.drain_remaining().await.unwrap_or_default();
                 return Err(ApiError::Status {
@@ -204,7 +211,10 @@ impl Client {
             &path,
             payload,
             &[
-                (crate::exec::PROTOCOL_HEADER, crate::exec::port_forward_protocol()),
+                (
+                    crate::exec::PROTOCOL_HEADER,
+                    crate::exec::port_forward_protocol(),
+                ),
                 ("content-type", "application/octet-stream"),
             ],
             Duration::from_secs(30),
@@ -237,9 +247,14 @@ impl Client {
             .collect();
         if pool_enabled() {
             let handle = crate::h3pool::runtime().spawn(async move {
-                tokio::time::timeout(timeout, client.pooled_exchange(&method, &path, &body, &headers))
-                    .await
-                    .map_err(|_| ApiError::Unreachable(format!("timed out talking to {}", client.addr)))?
+                tokio::time::timeout(
+                    timeout,
+                    client.pooled_exchange(&method, &path, &body, &headers),
+                )
+                .await
+                .map_err(|_| {
+                    ApiError::Unreachable(format!("timed out talking to {}", client.addr))
+                })?
             });
             return futures::executor::block_on(handle).map_err(ApiError::message)?;
         }
@@ -291,7 +306,8 @@ impl Client {
             cert_pem: &self.cert_pem,
             key_pem: &self.key_pem,
         };
-        crate::h3pool::round_trip(identity, || self.mtls_config(), method, path, body, headers).await
+        crate::h3pool::round_trip(identity, || self.mtls_config(), method, path, body, headers)
+            .await
     }
 
     pub fn exec_pod(
@@ -383,7 +399,15 @@ impl Client {
         let addr = self.addr;
         let server_name = self.server_name.clone();
         let protocol = protocol.to_string();
-        runtime.block_on(exec_live(addr, &server_name, tls, &path, &protocol, size, rx))
+        runtime.block_on(exec_live(
+            addr,
+            &server_name,
+            tls,
+            &path,
+            &protocol,
+            size,
+            rx,
+        ))
     }
 
     pub fn attach_pod(
@@ -396,7 +420,11 @@ impl Client {
         self.open_exec_streams(&path, protocol)
     }
 
-    fn open_exec_streams(&self, path: &str, protocol: &str) -> Result<crate::exec::ExecOutput, ApiError> {
+    fn open_exec_streams(
+        &self,
+        path: &str,
+        protocol: &str,
+    ) -> Result<crate::exec::ExecOutput, ApiError> {
         install_crypto();
         let mut roots = rustls::RootCertStore::empty();
         for cert in load_certs(&self.ca_pem)? {
@@ -444,11 +472,27 @@ impl Client {
         serde_json::from_slice(&body).map_err(ApiError::message)
     }
 
-    pub fn put_json(&self, path: &str, value: &serde_json::Value) -> Result<(u16, serde_json::Value), ApiError> {
+    pub fn put_json(
+        &self,
+        path: &str,
+        value: &serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), ApiError> {
         self.write_json("PUT", path, value)
     }
 
-    pub fn post_json(&self, path: &str, value: &serde_json::Value) -> Result<(u16, serde_json::Value), ApiError> {
+    pub fn patch_json(
+        &self,
+        path: &str,
+        value: &serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), ApiError> {
+        self.write_json("PATCH", path, value)
+    }
+
+    pub fn post_json(
+        &self,
+        path: &str,
+        value: &serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), ApiError> {
         self.write_json("POST", path, value)
     }
 
@@ -487,12 +531,25 @@ impl Client {
                 .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
                 .collect();
             return crate::h3pool::runtime()
-                .spawn(async move { client.pooled_exchange(&method, &path, &body, &headers).await })
+                .spawn(async move {
+                    client
+                        .pooled_exchange(&method, &path, &body, &headers)
+                        .await
+                })
                 .await
                 .map_err(ApiError::message)?;
         }
         let tls = self.mtls_config()?;
-        http_round_trip(self.addr, &self.server_name, tls, method, path, body, headers).await
+        http_round_trip(
+            self.addr,
+            &self.server_name,
+            tls,
+            method,
+            path,
+            body,
+            headers,
+        )
+        .await
     }
 
     /// Unary proxy used by `kube-api-gateway`: mTLS as the gateway identity,
@@ -586,7 +643,15 @@ impl Client {
     /// Read `kube-public/cluster-info` without trusting the server certificate yet.
     /// The caller checks the CA public-key hash before using the result.
     pub fn discover_cluster_ca(addr: SocketAddr) -> Result<String, ApiError> {
-        let (status, body) = block_round_trip(addr, "localhost", insecure_client_config()?, "GET", CLUSTER_INFO, b"", &[])?;
+        let (status, body) = block_round_trip(
+            addr,
+            "localhost",
+            insecure_client_config()?,
+            "GET",
+            CLUSTER_INFO,
+            b"",
+            &[],
+        )?;
         if status >= 400 {
             return Err(ApiError::Status {
                 code: status,
@@ -597,12 +662,14 @@ impl Client {
         let kubeconfig = object["data"]["kubeconfig"]
             .as_str()
             .ok_or_else(|| ApiError::message("cluster-info is missing data.kubeconfig"))?;
-        let parsed: serde_yaml::Value = serde_yaml::from_str(kubeconfig).map_err(ApiError::message)?;
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(kubeconfig).map_err(ApiError::message)?;
         let encoded = parsed["clusters"][0]["cluster"]["certificate-authority-data"]
             .as_str()
             .ok_or_else(|| ApiError::message("cluster-info kubeconfig has no CA"))?;
-        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim())
-            .map_err(ApiError::message)?;
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded.trim())
+                .map_err(ApiError::message)?;
         String::from_utf8(bytes).map_err(ApiError::message)
     }
 
@@ -614,7 +681,8 @@ impl Client {
         token: &str,
         node_name: &str,
     ) -> Result<(String, String, Option<(String, String)>), ApiError> {
-        let body = serde_json::to_vec(&serde_json::json!({"nodeName": node_name})).map_err(ApiError::message)?;
+        let body = serde_json::to_vec(&serde_json::json!({"nodeName": node_name}))
+            .map_err(ApiError::message)?;
         let authorization = format!("Bearer {token}");
         let (status, response) = block_round_trip(
             addr,
@@ -631,7 +699,8 @@ impl Client {
                 body: String::from_utf8_lossy(&response).into_owned(),
             });
         }
-        let parsed: serde_json::Value = serde_json::from_slice(&response).map_err(ApiError::message)?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&response).map_err(ApiError::message)?;
         let cert = parsed["cert"]
             .as_str()
             .ok_or_else(|| ApiError::message("bootstrap response has no cert"))?
@@ -640,7 +709,10 @@ impl Client {
             .as_str()
             .ok_or_else(|| ApiError::message("bootstrap response has no key"))?
             .to_string();
-        let serving = match (parsed["servingCert"].as_str(), parsed["servingKey"].as_str()) {
+        let serving = match (
+            parsed["servingCert"].as_str(),
+            parsed["servingKey"].as_str(),
+        ) {
             (Some(serving_cert), Some(serving_key)) => {
                 Some((serving_cert.to_string(), serving_key.to_string()))
             }
@@ -672,7 +744,8 @@ impl Client {
                 body: String::from_utf8_lossy(&response).into_owned(),
             });
         }
-        let parsed: serde_json::Value = serde_json::from_slice(&response).map_err(ApiError::message)?;
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&response).map_err(ApiError::message)?;
         parsed["encrypted"]
             .as_str()
             .map(str::to_string)
@@ -838,15 +911,7 @@ fn block_round_trip(
             .collect();
         tokio::time::timeout(
             Duration::from_secs(5),
-            http_round_trip(
-                addr,
-                &server_name,
-                tls,
-                &method,
-                &path,
-                &body,
-                &header_refs,
-            ),
+            http_round_trip(addr, &server_name, tls, &method, &path, &body, &header_refs),
         )
         .await
         .map_err(|_| ApiError::Unreachable(format!("timed out talking to {addr}")))?
@@ -1163,7 +1228,8 @@ async fn exec_live(
     .await?;
     let session = String::from_utf8_lossy(&body).trim().to_string();
     let base = format!("{path}{joiner}session={session}");
-    let stream_path = |stream: k8s_transport::CommandStream| format!("{base}&stream={}", stream.id());
+    let stream_path =
+        |stream: k8s_transport::CommandStream| format!("{base}&stream={}", stream.id());
     let resize = format!(r#"{{"width":{width},"height":{height}}}"#);
     channel_round(
         &mut send_request,
@@ -1177,7 +1243,16 @@ async fn exec_live(
     .await?;
     // The first stdin POST starts the process.
     let stdin_path = stream_path(k8s_transport::CommandStream::StdIn);
-    channel_round(&mut send_request, &mut drive, server_name, "POST", &stdin_path, b"", &headers).await?;
+    channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "POST",
+        &stdin_path,
+        b"",
+        &headers,
+    )
+    .await?;
     let stdout_path = stream_path(k8s_transport::CommandStream::StdOut);
     let stderr_path = stream_path(k8s_transport::CommandStream::StdErr);
     let mut input_open = true;
@@ -1199,8 +1274,16 @@ async fn exec_live(
             }
             if !chunk.is_empty() {
                 active = true;
-                channel_round(&mut send_request, &mut drive, server_name, "POST", &stdin_path, &chunk, &headers)
-                    .await?;
+                channel_round(
+                    &mut send_request,
+                    &mut drive,
+                    server_name,
+                    "POST",
+                    &stdin_path,
+                    &chunk,
+                    &headers,
+                )
+                .await?;
             }
             if eof {
                 input_open = false;
@@ -1216,10 +1299,26 @@ async fn exec_live(
                 .await?;
             }
         }
-        let (status, out) =
-            channel_round(&mut send_request, &mut drive, server_name, "GET", &stdout_path, b"", &headers).await?;
-        let (_, err) =
-            channel_round(&mut send_request, &mut drive, server_name, "GET", &stderr_path, b"", &headers).await?;
+        let (status, out) = channel_round(
+            &mut send_request,
+            &mut drive,
+            server_name,
+            "GET",
+            &stdout_path,
+            b"",
+            &headers,
+        )
+        .await?;
+        let (_, err) = channel_round(
+            &mut send_request,
+            &mut drive,
+            server_name,
+            "GET",
+            &stderr_path,
+            b"",
+            &headers,
+        )
+        .await?;
         if !out.is_empty() {
             active = true;
             let mut stdout = std::io::stdout().lock();
@@ -1406,7 +1505,9 @@ async fn watch_error_body(
     };
     let _ = tokio::time::timeout(Duration::from_secs(2), read).await;
     match serde_json::from_slice::<serde_json::Value>(&body) {
-        Ok(status) if status["message"].is_string() => status["message"].as_str().unwrap_or_default().to_string(),
+        Ok(status) if status["message"].is_string() => {
+            status["message"].as_str().unwrap_or_default().to_string()
+        }
         _ => String::from_utf8_lossy(&body).trim().to_string(),
     }
 }
@@ -1445,7 +1546,11 @@ fn quic_client_config(crypto: QuicClientConfig) -> quinn::ClientConfig {
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     // Finite so a watch to a server that vanished without a reset (powered
     // off, partitioned) fails and is reopened instead of hanging for good.
-    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("30s fits IdleTimeout")));
+    transport.max_idle_timeout(Some(
+        Duration::from_secs(30)
+            .try_into()
+            .expect("30s fits IdleTimeout"),
+    ));
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     config
@@ -1490,10 +1595,7 @@ mod tests {
 
     #[test]
     fn watch_query_adds_watch_flag() {
-        assert_eq!(
-            watch_query("/api/v1/pods"),
-            "/api/v1/pods?watch=1"
-        );
+        assert_eq!(watch_query("/api/v1/pods"), "/api/v1/pods?watch=1");
         assert_eq!(
             watch_query("/api/v1/pods?resourceVersion=5"),
             "/api/v1/pods?resourceVersion=5&watch=1"

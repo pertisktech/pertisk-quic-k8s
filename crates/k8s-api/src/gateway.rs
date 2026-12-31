@@ -125,7 +125,9 @@ async fn serve_h2(
         .await
         .map_err(ApiError::message)?;
     while let Some(next) = conn.accept().await {
-        let Ok((request, mut respond)) = next else { break };
+        let Ok((request, mut respond)) = next else {
+            break;
+        };
         let upstream = upstream.clone();
         tokio::spawn(async move {
             let method = request.method().as_str().to_string();
@@ -289,8 +291,7 @@ async fn serve_h1(
     mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     peer: SocketAddr,
 ) -> Result<(), ApiError> {
-    let (method, raw_target, headers, content_length, mut pending) =
-        read_h1_head(&mut tls).await?;
+    let (method, raw_target, headers, content_length, mut pending) = read_h1_head(&mut tls).await?;
     let mut authorization = None;
     let mut content_type = None;
     let mut accept = None;
@@ -321,12 +322,7 @@ async fn serve_h1(
             .collect::<Vec<_>>();
         eprintln!("[gateway H1] WS exec {path}?{query} from={peer}");
         return crate::gateway_ws::handle_exec_websocket(
-            upstream,
-            tls,
-            &path,
-            &query,
-            &key,
-            &protocols,
+            upstream, tls, &path, &query, &key, &protocols,
         )
         .await;
     }
@@ -533,9 +529,18 @@ mod tests {
 
     #[test]
     fn log_follow_is_streamed() {
-        assert!(streamed_response("/api/v1/namespaces/default/pods/web/log", "container=app&follow=true"));
-        assert!(!streamed_response("/api/v1/namespaces/default/pods/web/log", "follow=false&tailLines=5"));
-        assert!(!streamed_response("/api/v1/namespaces/default/pods/web", "follow=true"));
+        assert!(streamed_response(
+            "/api/v1/namespaces/default/pods/web/log",
+            "container=app&follow=true"
+        ));
+        assert!(!streamed_response(
+            "/api/v1/namespaces/default/pods/web/log",
+            "follow=false&tailLines=5"
+        ));
+        assert!(!streamed_response(
+            "/api/v1/namespaces/default/pods/web",
+            "follow=true"
+        ));
     }
 
     #[test]

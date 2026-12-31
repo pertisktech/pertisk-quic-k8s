@@ -146,13 +146,10 @@ fn upsert_node(
         annotations.insert(CONTAINER_USAGE_AT.into(), json!(unix_now().to_string()));
     }
     node["metadata"]["annotations"] = serde_json::Value::Object(annotations);
+    let now = crate::store::now_rfc3339();
+    let pressures = node_pressure();
     let mut status = json!({
-        "conditions": [{
-            "type": "Ready",
-            "status": "True",
-            "reason": "KubeletReady",
-            "message": "kubelet synced over HTTP/3"
-        }]
+        "conditions": kubelet_node_conditions(&node["status"]["conditions"], &now, pressures)
     });
     let internal_ip = detect_node_ip(client.addr);
     let mut addresses = vec![json!({"type": "InternalIP", "address": internal_ip})];
@@ -183,7 +180,134 @@ fn upsert_node(
     }
     node["status"] = status;
     client.put_json(&path, &node)?;
+    renew_node_lease(client, name)?;
     Ok((name.to_string(), ips))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NodePressure {
+    memory: bool,
+    disk: bool,
+    pid: bool,
+}
+
+fn node_pressure() -> NodePressure {
+    let (_, _, mem_avail_ki, fs_cap, _, fs_avail) = detect_host_metrics();
+    NodePressure {
+        memory: mem_avail_ki < 100 * 1024,
+        disk: fs_cap > 0 && (fs_avail as f64) / (fs_cap as f64) < 0.10,
+        pid: pid_pressure(),
+    }
+}
+
+fn pid_pressure() -> bool {
+    let max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if max == 0 {
+        return false;
+    }
+    let used = std::fs::read_dir("/proc")
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+                })
+                .count() as u64
+        })
+        .unwrap_or(0);
+    used.saturating_mul(10) >= max.saturating_mul(9)
+}
+
+/// Kubelet-owned node conditions with heartbeat and transition timestamps.
+pub(crate) fn kubelet_node_conditions(previous: &Value, now: &str, pressure: NodePressure) -> Value {
+    json!([
+        timed_condition(previous, "Ready", "True", "KubeletReady", "kubelet is posting ready status", now),
+        timed_condition(
+            previous,
+            "MemoryPressure",
+            if pressure.memory { "True" } else { "False" },
+            if pressure.memory { "KubeletHasInsufficientMemory" } else { "KubeletHasSufficientMemory" },
+            if pressure.memory {
+                "kubelet has insufficient memory available"
+            } else {
+                "kubelet has sufficient memory available"
+            },
+            now
+        ),
+        timed_condition(
+            previous,
+            "DiskPressure",
+            if pressure.disk { "True" } else { "False" },
+            if pressure.disk { "KubeletHasDiskPressure" } else { "KubeletHasNoDiskPressure" },
+            if pressure.disk { "kubelet has disk pressure" } else { "kubelet has no disk pressure" },
+            now
+        ),
+        timed_condition(
+            previous,
+            "PIDPressure",
+            if pressure.pid { "True" } else { "False" },
+            if pressure.pid { "KubeletHasInsufficientPID" } else { "KubeletHasSufficientPID" },
+            if pressure.pid {
+                "kubelet has insufficient PID available"
+            } else {
+                "kubelet has sufficient PID available"
+            },
+            now
+        ),
+    ])
+}
+
+fn timed_condition(
+    previous: &Value,
+    typ: &str,
+    status: &str,
+    reason: &str,
+    message: &str,
+    now: &str,
+) -> Value {
+    let last_transition = previous
+        .as_array()
+        .and_then(|conds| conds.iter().find(|c| c["type"] == typ))
+        .filter(|c| c["status"].as_str() == Some(status))
+        .and_then(|c| c["lastTransitionTime"].as_str())
+        .unwrap_or(now);
+    json!({
+        "type": typ,
+        "status": status,
+        "reason": reason,
+        "message": message,
+        "lastHeartbeatTime": now,
+        "lastTransitionTime": last_transition,
+    })
+}
+
+fn renew_node_lease(client: &Client, name: &str) -> Result<(), ApiError> {
+    let path = format!("/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{name}");
+    let now = crate::store::now_rfc3339();
+    let mut lease = match client.get_json(&path) {
+        Ok(existing) => existing,
+        Err(ApiError::Status { code: 404, .. }) => json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {"name": name, "namespace": "kube-node-lease"}
+        }),
+        Err(err) => return Err(err),
+    };
+    lease["apiVersion"] = json!("coordination.k8s.io/v1");
+    lease["kind"] = json!("Lease");
+    lease["metadata"]["name"] = json!(name);
+    lease["metadata"]["namespace"] = json!("kube-node-lease");
+    lease["spec"]["holderIdentity"] = json!(name);
+    lease["spec"]["leaseDurationSeconds"] = json!(40);
+    lease["spec"]["renewTime"] = json!(now);
+    client.put_json(&path, &lease)?;
+    Ok(())
 }
 
 fn detect_capacity(max_pods: u32) -> Value {
@@ -589,7 +713,8 @@ fn fs_bytes(path: &str) -> Option<(u64, u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{config_max_pods, node_memory_ki};
+    use super::{config_max_pods, kubelet_node_conditions, node_memory_ki, NodePressure};
+    use serde_json::json;
 
     #[test]
     fn kubelet_config_max_pods() {
@@ -610,5 +735,28 @@ mod tests {
         assert_eq!(ws, 8074664 - 7034160 - 429200);
         assert_eq!(avail, 8074664 - ws);
         assert_eq!(node_memory_ki("MemTotal: 1000 kB\nMemFree: 100 kB\n"), (900, 100));
+    }
+
+    #[test]
+    fn node_conditions_keep_transition_and_refresh_heartbeat() {
+        let previous = json!([{
+            "type": "Ready",
+            "status": "True",
+            "lastHeartbeatTime": "2026-12-31T11:00:00Z",
+            "lastTransitionTime": "2026-12-31T10:00:00Z"
+        }]);
+        let now = "2026-12-31T12:00:00Z";
+        let conds = kubelet_node_conditions(
+            &previous,
+            now,
+            NodePressure { memory: false, disk: false, pid: false },
+        );
+        let ready = conds.as_array().unwrap().iter().find(|c| c["type"] == "Ready").unwrap();
+        assert_eq!(ready["lastHeartbeatTime"], now);
+        assert_eq!(ready["lastTransitionTime"], "2026-12-31T10:00:00Z");
+        let types: Vec<_> = conds.as_array().unwrap().iter().filter_map(|c| c["type"].as_str()).collect();
+        assert!(types.contains(&"MemoryPressure"));
+        assert!(types.contains(&"DiskPressure"));
+        assert!(types.contains(&"PIDPressure"));
     }
 }

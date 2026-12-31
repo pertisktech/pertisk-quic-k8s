@@ -227,17 +227,58 @@ pub fn start_container(namespace: &str, pod_name: &str, pod: &Value) -> StartOut
 
 /// Stop and remove a pod's containers and sandbox on the host runtime.
 pub fn stop_pod(namespace: &str, pod_name: &str) {
+    stop_pod_grace(namespace, pod_name, 0);
+}
+
+/// True when a host runtime still has a sandbox or container for this pod.
+pub fn pod_runtime_present(namespace: &str, pod_name: &str) -> bool {
+    if host_runtime().is_none() {
+        return false;
+    }
+    if inspect_app_container(namespace, pod_name).is_some() {
+        return true;
+    }
+    !pod_sandboxes(namespace, pod_name).is_empty()
+}
+
+/// SIGTERM and wait up to `timeout_secs` (0 = force), then remove the sandbox.
+pub fn stop_pod_grace(namespace: &str, pod_name: &str, timeout_secs: i64) {
     let Some(host) = host_runtime() else {
         return;
     };
     let cname = format!("k8s-{namespace}-{pod_name}");
+    let timeout = timeout_secs.max(0);
     match host.runtime {
-        Runtime::CriO | Runtime::Containerd => remove_sandboxes_named(namespace, pod_name),
+        Runtime::CriO | Runtime::Containerd => {
+            if timeout == 0 {
+                remove_sandboxes_named(namespace, pod_name);
+                return;
+            }
+            let wait = timeout.to_string();
+            for sb in pod_sandboxes(namespace, pod_name) {
+                if !run_ok("crictl", &["stopp", "-t", &wait, &sb.id]) {
+                    let _ = run_ok("crictl", &["stopp", &sb.id]);
+                }
+                let _ = run_ok("crictl", &["rmp", "-f", &sb.id]);
+            }
+        }
         Runtime::Podman => {
-            let _ = run_ok("podman", &["rm", "-f", &cname]);
+            if timeout == 0 {
+                let _ = run_ok("podman", &["rm", "-f", &cname]);
+            } else {
+                let wait = timeout.to_string();
+                let _ = run_ok("podman", &["stop", "-t", &wait, &cname]);
+                let _ = run_ok("podman", &["rm", "-f", &cname]);
+            }
         }
         Runtime::Docker => {
-            let _ = run_ok("docker", &["rm", "-f", &cname]);
+            if timeout == 0 {
+                let _ = run_ok("docker", &["rm", "-f", &cname]);
+            } else {
+                let wait = timeout.to_string();
+                let _ = run_ok("docker", &["stop", "-t", &wait, &cname]);
+                let _ = run_ok("docker", &["rm", "-f", &cname]);
+            }
         }
     }
 }
