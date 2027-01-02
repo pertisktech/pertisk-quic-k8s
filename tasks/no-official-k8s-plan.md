@@ -39,7 +39,8 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 - [x] **JSON Status 404 / delete+binding+eviction resourceVersion / ManagedFields Accept drop** (1.38 alignment pass).
 - [x] **DRA DeviceTaintRule + Workload/PodGroup/CompositePodGroup APIs** registered for CRUD/discovery (scheduler gang/TAS/DRA plugins still deferred — see `tasks/k8s-1.38-gap-matrix.md`).
 - [x] **Probe HTTP2/gRPC + env-file quote reject + shorter re-delete grace** (1.38 kubelet/CRI slice).
-- [ ] **Remaining vs stock 1.38 (deferred):** node/pod affinity & topologySpread; full DRA allocator / TAS; metrics-driven HPA; mutating webhooks; CEL/OIDC/ML-DSA; watch-cache stall resume.
+- [x] **metrics.k8s.io/v1** (1.38 recheck, 2027-01-02): discovery prefers `v1`; `v1beta1` remains served. `kubectl top` and HPA read `v1` then `v1beta1`.
+- [ ] **Remaining vs stock 1.38 (deferred):** node/pod affinity & topologySpread; full DRA allocator / TAS; pod-level resources; strict IP/CIDR validation; CEL/OIDC/ML-DSA; watch-cache stall resume.
 - [x] **Field & label selectors + pagination**: support `labelSelector` (`=`, `==`, `!=`, key existence), `fieldSelector` (dotted paths with `=`, `==`, `!=`), and `limit`/`continue` pagination on list requests.
 - [x] **EndpointSlices (`discovery.k8s.io/v1`)**: generate and maintain dual-stack `EndpointSlice` objects (`addressType: IPv4` and `IPv6`, with `kubernetes.io/service-name` label and `ownerReferences`) alongside `Endpoints`.
 
@@ -49,7 +50,7 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 - [x] **StatefulSet ordered rollout & volumeClaimTemplates**: sequential ordinal pod creation (`0..N-1`), headless `hostname`/`subdomain` DNS, `ownerReferences`, and per-pod PVC creation from `volumeClaimTemplates`.
 - [x] **Job & CronJob**: Job pod reconciliation plus `CronJob` controller (`ensure_cronjobs`) spawning `batch/v1` Jobs with `ownerReferences` and honoring `spec.suspend`.
 - [x] **Garbage collection**: cascade-delete orphaned pods whose `ownerReferences` (`Deployment`, `DaemonSet`, `StatefulSet`, `Job`) no longer exist (`metadata.finalizers` blocking remaining).
-- [x] **HorizontalPodAutoscaler (`autoscaling/v2`)**: reconcile `HorizontalPodAutoscaler` against `Deployment`/`StatefulSet` targets, enforce `[minReplicas, maxReplicas]` bounds, emit `SuccessfulRescale` events, and update `status.currentReplicas`/`desiredReplicas`.
+- [x] **HorizontalPodAutoscaler (`autoscaling/v2`)**: reconcile from `metrics.k8s.io` CPU/memory, enforce `[minReplicas, maxReplicas]` bounds, emit `SuccessfulRescale` events, and update `status.currentReplicas`/`desiredReplicas`.
 
 ## 7. Operations & Verification (Priority: Low)
 

@@ -734,6 +734,14 @@ fn format_memory(raw: &str) -> String {
     }
 }
 
+/// Prefer the 1.38 GA `metrics.k8s.io/v1` path, then fall back to `v1beta1`.
+fn metrics_get(client: &Client, suffix: &str) -> Result<Value, ApiError> {
+    match client.get_json(&format!("/apis/metrics.k8s.io/v1{suffix}")) {
+        Ok(value) => Ok(value),
+        Err(_) => client.get_json(&format!("/apis/metrics.k8s.io/v1beta1{suffix}")),
+    }
+}
+
 pub fn top(
     kubeconfig: &Path,
     resource: &str,
@@ -758,7 +766,7 @@ pub fn top(
     };
     match resource {
         "nodes" | "node" | "no" => {
-            let list = client.get_json("/apis/metrics.k8s.io/v1beta1/nodes")?;
+            let list = metrics_get(&client, "/nodes")?;
             let nodes = client.get_json("/api/v1/nodes")?;
             let allocatable = |name: &str| {
                 nodes["items"]
@@ -791,11 +799,11 @@ pub fn top(
             finish(lines)
         }
         "pods" | "pod" | "po" => {
-            let path = match namespace {
-                Some(ns) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods"),
-                None => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
+            let suffix = match namespace {
+                Some(ns) => format!("/namespaces/{ns}/pods"),
+                None => "/pods".to_string(),
             };
-            let list = client.get_json(&path)?;
+            let list = metrics_get(&client, &suffix)?;
             let all = namespace.is_none();
             let header = "NAME\tCPU(cores)\tMEMORY(bytes)";
             let mut lines = vec![if all { format!("NAMESPACE\t{header}") } else { header.to_string() }];

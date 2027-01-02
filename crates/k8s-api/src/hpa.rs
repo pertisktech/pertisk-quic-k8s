@@ -340,7 +340,8 @@ fn selector_matches(selector: &Value, labels: &Value) -> bool {
 type Usage = HashMap<String, HashMap<String, (u64, u64)>>;
 
 fn pod_usage(client: &Client, ns: &str) -> Result<Usage, String> {
-    let items = list_items(client, &format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods"))
+    let items = list_items(client, &format!("/apis/metrics.k8s.io/v1/namespaces/{ns}/pods"))
+        .or_else(|_| list_items(client, &format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods")))
         .map_err(|err| format!("unable to get metrics for resource: {err}"))?;
     Ok(items
         .iter()

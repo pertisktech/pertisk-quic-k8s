@@ -139,4 +139,4 @@ Both live clusters have three masters, but only the first one serves the API. Ev
 2. Replicated datastore, then a moving control-plane endpoint (section 7).
 3. ~~`resourceVersion` conflicts for every resource, not only Leases.~~ Done: client-sent stale `resourceVersion` → 409 for every resource; the main write path is a `Txn` compare on the `mod_revision` it read. Still blind: the status-subresource writes and the internal `update` helper (`etcd.put`), and deletes are unconditional.
 4. Drop the duplicate systemd controller-manager and scheduler on masters.
-5. Remaining 1.38 items in [k8s-1.38-gap-matrix.md](k8s-1.38-gap-matrix.md) and [no-official-k8s-plan.md](no-official-k8s-plan.md).
+5. Remaining 1.38 items in [k8s-1.38-gap-matrix.md](k8s-1.38-gap-matrix.md) and [no-official-k8s-plan.md](no-official-k8s-plan.md). Rechecked 2027-01-02 against official `v1.38.0`; this tree now serves `metrics.k8s.io/v1`.

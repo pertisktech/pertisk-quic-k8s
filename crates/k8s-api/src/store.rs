@@ -670,8 +670,8 @@ enum Target {
     ApiGroupList,
     ApiGroup(String),
     ApiResourceList(String),
-    MetricsNodes(Option<String>),
-    MetricsPods(String, Option<String>),
+    MetricsNodes { version: String, name: Option<String> },
+    MetricsPods { version: String, namespace: String, name: Option<String> },
     NodeStatsSummary(String),
     List(Resource, String),
     One(Resource, String, String),
@@ -714,8 +714,10 @@ impl Store {
             Target::ApiGroupList => json_response(200, &api_group_list_body()),
             Target::ApiGroup(group) => json_response(200, &api_group_body(&group)),
             Target::ApiResourceList(gv) => json_response(200, &api_resource_list_body(&gv)),
-            Target::MetricsNodes(name) => self.metrics_nodes(name.as_deref()),
-            Target::MetricsPods(ns, name) => self.metrics_pods(&ns, name.as_deref()),
+            Target::MetricsNodes { version, name } => self.metrics_nodes(&version, name.as_deref()),
+            Target::MetricsPods { version, namespace, name } => {
+                self.metrics_pods(&version, &namespace, name.as_deref())
+            }
             Target::NodeStatsSummary(name) => self.node_stats_summary(&name),
             Target::List(resource, namespace) => {
                 self.collection(method, resource, &namespace, query, body)
@@ -763,8 +765,9 @@ impl Store {
         }
     }
 
-    fn metrics_nodes(&self, name: Option<&str>) -> (u16, Vec<u8>) {
-        let cache_key = format!("nodes:{}", name.unwrap_or("*"));
+    fn metrics_nodes(&self, version: &str, name: Option<&str>) -> (u16, Vec<u8>) {
+        let cache_key = format!("{version}:nodes:{}", name.unwrap_or("*"));
+        let api_version = format!("metrics.k8s.io/{version}");
         if let Some(hit) = metrics_cache_get(&cache_key) {
             return (200, hit);
         }
@@ -815,7 +818,7 @@ impl Store {
             return match items.into_iter().next() {
                 Some(item) => {
                     let mut obj = item;
-                    obj["apiVersion"] = json!("metrics.k8s.io/v1beta1");
+                    obj["apiVersion"] = json!(api_version);
                     obj["kind"] = json!("NodeMetrics");
                     let resp = json_response(200, &obj);
                     metrics_cache_put(&cache_key, resp.1.clone());
@@ -828,7 +831,7 @@ impl Store {
             200,
             &json!({
                 "kind": "NodeMetricsList",
-                "apiVersion": "metrics.k8s.io/v1beta1",
+                "apiVersion": api_version,
                 "metadata": {},
                 "items": items
             }),
@@ -837,8 +840,9 @@ impl Store {
         resp
     }
 
-    fn metrics_pods(&self, namespace: &str, name: Option<&str>) -> (u16, Vec<u8>) {
-        let cache_key = format!("pods:{namespace}:{}", name.unwrap_or("*"));
+    fn metrics_pods(&self, version: &str, namespace: &str, name: Option<&str>) -> (u16, Vec<u8>) {
+        let cache_key = format!("{version}:pods:{namespace}:{}", name.unwrap_or("*"));
+        let api_version = format!("metrics.k8s.io/{version}");
         if let Some(hit) = metrics_cache_get(&cache_key) {
             return (200, hit);
         }
@@ -910,7 +914,7 @@ impl Store {
             return match items.into_iter().next() {
                 Some(item) => {
                     let mut obj = item;
-                    obj["apiVersion"] = json!("metrics.k8s.io/v1beta1");
+                    obj["apiVersion"] = json!(api_version);
                     obj["kind"] = json!("PodMetrics");
                     let resp = json_response(200, &obj);
                     metrics_cache_put(&cache_key, resp.1.clone());
@@ -923,7 +927,7 @@ impl Store {
             200,
             &json!({
                 "kind": "PodMetricsList",
-                "apiVersion": "metrics.k8s.io/v1beta1",
+                "apiVersion": api_version,
                 "metadata": {},
                 "items": items
             }),
@@ -2696,6 +2700,10 @@ fn fan_out(watchers: &Mutex<Vec<Watcher>>, action: &'static str, object: &Value)
     }
 }
 
+fn metrics_api_version(version: &str) -> bool {
+    matches!(version, "v1" | "v1beta1")
+}
+
 fn route(path: &str) -> Option<Target> {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match parts.as_slice() {
@@ -2706,22 +2714,46 @@ fn route(path: &str) -> Option<Target> {
         ["api", "v1"] => Some(Target::ApiResourceList("v1".to_string())),
         ["apis"] => Some(Target::ApiGroupList),
         ["apis", group] => Some(Target::ApiGroup((*group).to_string())),
-        ["apis", "metrics.k8s.io", "v1beta1"] => Some(Target::ApiResourceList(
-            "metrics.k8s.io/v1beta1".to_string(),
-        )),
-        ["apis", "metrics.k8s.io", "v1beta1", "nodes"] => Some(Target::MetricsNodes(None)),
-        ["apis", "metrics.k8s.io", "v1beta1", "nodes", name] => {
-            Some(Target::MetricsNodes(Some((*name).to_string())))
+        ["apis", "metrics.k8s.io", version] if metrics_api_version(version) => {
+            Some(Target::ApiResourceList(format!("metrics.k8s.io/{version}")))
         }
-        ["apis", "metrics.k8s.io", "v1beta1", "pods"] => {
-            Some(Target::MetricsPods(String::new(), None))
+        ["apis", "metrics.k8s.io", version, "nodes"] if metrics_api_version(version) => {
+            Some(Target::MetricsNodes {
+                version: (*version).to_string(),
+                name: None,
+            })
         }
-        ["apis", "metrics.k8s.io", "v1beta1", "namespaces", ns, "pods"] => {
-            Some(Target::MetricsPods((*ns).to_string(), None))
+        ["apis", "metrics.k8s.io", version, "nodes", name] if metrics_api_version(version) => {
+            Some(Target::MetricsNodes {
+                version: (*version).to_string(),
+                name: Some((*name).to_string()),
+            })
         }
-        ["apis", "metrics.k8s.io", "v1beta1", "namespaces", ns, "pods", name] => Some(
-            Target::MetricsPods((*ns).to_string(), Some((*name).to_string())),
-        ),
+        ["apis", "metrics.k8s.io", version, "pods"] if metrics_api_version(version) => {
+            Some(Target::MetricsPods {
+                version: (*version).to_string(),
+                namespace: String::new(),
+                name: None,
+            })
+        }
+        ["apis", "metrics.k8s.io", version, "namespaces", ns, "pods"]
+            if metrics_api_version(version) =>
+        {
+            Some(Target::MetricsPods {
+                version: (*version).to_string(),
+                namespace: (*ns).to_string(),
+                name: None,
+            })
+        }
+        ["apis", "metrics.k8s.io", version, "namespaces", ns, "pods", name]
+            if metrics_api_version(version) =>
+        {
+            Some(Target::MetricsPods {
+                version: (*version).to_string(),
+                namespace: (*ns).to_string(),
+                name: Some((*name).to_string()),
+            })
+        }
         ["api", "v1", "nodes", name, "proxy", "stats", "summary"] => {
             Some(Target::NodeStatsSummary((*name).to_string()))
         }
@@ -3172,8 +3204,12 @@ fn group_versions(group: &str) -> Vec<&'static str> {
             }
         }
     }
-    if group == "metrics.k8s.io" && !versions.contains(&"v1beta1") {
-        versions.push("v1beta1");
+    if group == "metrics.k8s.io" {
+        for ver in ["v1", "v1beta1"] {
+            if !versions.contains(&ver) {
+                versions.push(ver);
+            }
+        }
     }
     if versions.is_empty() {
         versions.push("v1");
@@ -3291,7 +3327,7 @@ fn builtin_short_names(plural: &str, api_version: &str) -> &'static [&'static st
 }
 
 fn api_resource_list_body(group_version: &str) -> Value {
-    if group_version == "metrics.k8s.io/v1beta1" {
+    if group_version == "metrics.k8s.io/v1" || group_version == "metrics.k8s.io/v1beta1" {
         return json!({
             "kind": "APIResourceList",
             "apiVersion": "v1",
@@ -5427,6 +5463,8 @@ pub(crate) fn openapi_v3_index() -> Value {
     {
         gvs.push(r.api_version.to_string());
     }
+    gvs.push("metrics.k8s.io/v1".into());
+    gvs.push("metrics.k8s.io/v1beta1".into());
     gvs.sort();
     gvs.dedup();
     for gv in gvs {
@@ -5495,6 +5533,32 @@ pub(crate) fn openapi_v3_group(subpath: &str) -> Option<Value> {
                 }
             }),
         );
+    }
+    if gv == "metrics.k8s.io/v1" || gv == "metrics.k8s.io/v1beta1" {
+        found = true;
+        for kind in ["NodeMetrics", "NodeMetricsList", "PodMetrics", "PodMetricsList"] {
+            schemas.insert(
+                kind.to_string(),
+                json!({
+                    "type": "object",
+                    "x-kubernetes-group-version-kind": [{
+                        "group": "metrics.k8s.io",
+                        "version": gv.rsplit('/').next().unwrap_or("v1"),
+                        "kind": kind
+                    }],
+                    "properties": {
+                        "apiVersion": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "metadata": {"type": "object"},
+                        "timestamp": {"type": "string"},
+                        "window": {"type": "string"},
+                        "usage": {"type": "object"},
+                        "containers": {"type": "array"},
+                        "items": {"type": "array"}
+                    }
+                }),
+            );
+        }
     }
     if !found {
         return None;
@@ -6828,6 +6892,27 @@ mod tests {
         assert_eq!(crds["items"].as_array().unwrap().len(), 0);
         let (code, _) = store.handle("GET", "/apis/metrics.k8s.io/v1beta1/pods", b"");
         assert_eq!(code, 200);
+        let (code, body) = store.handle("GET", "/apis/metrics.k8s.io", b"");
+        assert_eq!(code, 200);
+        let group: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(group["preferredVersion"]["version"], "v1");
+        let versions: Vec<_> = group["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["version"].as_str())
+            .collect();
+        assert!(versions.contains(&"v1"));
+        assert!(versions.contains(&"v1beta1"));
+        let (code, body) = store.handle("GET", "/apis/metrics.k8s.io/v1/pods", b"");
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list["apiVersion"], "metrics.k8s.io/v1");
+        let (code, body) = store.handle("GET", "/apis/metrics.k8s.io/v1/nodes", b"");
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list["apiVersion"], "metrics.k8s.io/v1");
+        assert!(openapi_v3_group("apis/metrics.k8s.io/v1").is_some());
     }
 
     #[test]

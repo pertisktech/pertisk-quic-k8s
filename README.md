@@ -1,6 +1,6 @@
 # k8s-rust-apps
 
-Native Kubernetes components in Rust, targeting Kubernetes `v1.38.0`. Each binary is a Rust implementation of its Kubernetes role. The API, watches, exec, attach, logs, and port-forward run over **HTTP/3 (QUIC over UDP)**. An optional `--allow-tcp` flag adds an HTTPS listener (HTTP/2 and HTTP/1.1) on the same address for standard clients such as Helm, Cilium, and Go `kubectl`.
+Native Kubernetes components in Rust, targeting Kubernetes 1.38 (official latest GA is `v1.38.0`). Each binary is a Rust implementation of its Kubernetes role. The API, watches, exec, attach, logs, and port-forward run over **HTTP/3 (QUIC over UDP)**. An optional `--allow-tcp` flag adds an HTTPS listener (HTTP/2 and HTTP/1.1) on the same address for standard clients such as Helm, Cilium, and Go `kubectl`.
 
 ## Architecture
 
@@ -72,7 +72,7 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 ### API server
 
 - Serves the API on HTTP/3 (`ALPN: h3`, UDP). `--allow-tcp` also serves HTTPS over HTTP/2 and HTTP/1.1 on the same port.
-- Serves resources in the `v1`, `apps/v1`, `batch/v1`, `networking.k8s.io/v1`, `storage.k8s.io/v1`, `rbac.authorization.k8s.io/v1`, `admissionregistration.k8s.io/v1`, `apiextensions.k8s.io/v1`, `apiregistration.k8s.io/v1`, `autoscaling/v1` and `v2`, `policy/v1`, `coordination.k8s.io/v1`, `scheduling.k8s.io/v1`, `certificates.k8s.io/v1`, `discovery.k8s.io/v1`, `flowcontrol.apiserver.k8s.io/v1`, `resource.k8s.io/v1`, and `metrics.k8s.io/v1beta1` groups.
+- Serves resources in the `v1`, `apps/v1`, `batch/v1`, `networking.k8s.io/v1`, `storage.k8s.io/v1`, `rbac.authorization.k8s.io/v1`, `admissionregistration.k8s.io/v1`, `apiextensions.k8s.io/v1`, `apiregistration.k8s.io/v1`, `autoscaling/v1` and `v2`, `policy/v1`, `coordination.k8s.io/v1`, `scheduling.k8s.io/v1`, `certificates.k8s.io/v1`, `discovery.k8s.io/v1`, `flowcontrol.apiserver.k8s.io/v1`, `resource.k8s.io/v1`, and `metrics.k8s.io/v1` (preferred) and `v1beta1` groups.
 - Discovery, `/openapi/v2`, and `/openapi/v3` documents.
 - Answers `TokenReview` and `SelfSubjectReview`.
 - Decodes Kubernetes protobuf (`k8s\0`) request bodies so Helm can write Secrets.
@@ -112,8 +112,8 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 - **Garbage collection:** removes pods whose owner no longer exists.
 - **Services:** maintains `Endpoints` and `EndpointSlice` for Services with a selector.
 - **Scheduling:** binds unscheduled pods to Ready nodes, honoring node taints and pod tolerations.
-- **Autoscaling objects:** `HorizontalPodAutoscaler` (`autoscaling/v2`) is served and the controller clamps replica counts to `[minReplicas, maxReplicas]` (bounds only; not metrics-driven yet).
-- **Admission:** validating webhooks run on writes. A request a webhook rejects returns `403`. Mutating webhook configurations are stored, and their webhooks are not called yet.
+- **Autoscaling:** `HorizontalPodAutoscaler` (`autoscaling/v2`) scales from `metrics.k8s.io` CPU and memory (`Utilization` / `AverageValue`), with the usual `[minReplicas, maxReplicas]` bounds.
+- **Admission:** mutating then validating webhooks run on writes. A request a webhook rejects returns `403` with `admission webhook "<name>" denied the request: …`. `dryRun=All` runs admission without persisting.
 
 ### Kubelet
 
@@ -152,12 +152,12 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 
 - **Reading:** `version`, `get` (`-n`, `-A`, `-w` with reconnect, `-o wide|json|yaml`, and the resource aliases `pv`, `pvc`, `sc`, `ing`, `netpol`, `hpa`, `pdb`, `csr`, `apiservice`), `describe`, `api-resources`, `api-versions`, `cluster-info`, `config view`, `config current-context`, `config get-contexts`, and `auth whoami`. Global `--context` selects a named kubeconfig context.
 - **Writing:** `apply -f` (a file or an HTTP/HTTPS URL), `create namespace|configmap|secret`, `delete` (by resource and name, or with `-f`), `patch` (JSON patch, merge patch, or strategic merge), `label`, `annotate`, `run`, `expose`, and `scale` for Deployments and StatefulSets.
-- **Operations:** `rollout restart|status` for a deployment, `cordon`, `uncordon`, `top nodes|pods` (from the `metrics.k8s.io/v1beta1` API).
+- **Operations:** `rollout restart|status` for a deployment, `cordon`, `uncordon`, `top nodes|pods` (from `metrics.k8s.io/v1`, falling back to `v1beta1`).
 - **Pods:** `logs`, `exec` (`-i`/`-t`, `-c`, multi-stream v5), and `port-forward` (`LOCAL:REMOTE` or a single port).
 
 ### Metrics
 
-- The API server serves `metrics.k8s.io/v1beta1` for nodes and pods. `kubectl top` reads it.
+- The API server serves `metrics.k8s.io/v1` (preferred, as in Kubernetes 1.38) and `metrics.k8s.io/v1beta1` for nodes and pods. `kubectl top` reads them.
 - The kubelet reads node CPU and memory from `/proc`.
 
 ## Known limits
@@ -168,7 +168,7 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 - Port-forward dials `127.0.0.1` on the kubelet host.
 - Pod logs have no rotation.
 - On macOS, a pod's image runs its entrypoint only when the host can execute it, such as a shell script in the image. A Linux binary from an image does not run there.
-- HPA scaling is bounds-only (not metrics-driven). Mutating webhooks are stored but not called. DRA / Workload APIs are store-backed without full scheduler plugins.
+- DRA / Workload APIs are store-backed without full scheduler plugins. Pod-level resources and strict IP/CIDR validation from Kubernetes 1.38 are not enforced yet. See `tasks/k8s-1.38-gap-matrix.md`.
 - `--cluster-ip-alias` needs root to add loopback aliases. Its alias path is checked for the non-root error path only.
 
 ## Quick Start
