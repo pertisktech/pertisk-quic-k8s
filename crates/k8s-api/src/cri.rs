@@ -1,4 +1,4 @@
-//! Host container runtimes (containerd, CRI-O, Docker, Podman).
+//! Host container runtimes (containerd, CRI-O, pertisk-kcontainer, Docker, Podman).
 //!
 //! The kubelet reports the runtime that is really running on the node in
 //! `status.nodeInfo.containerRuntimeVersion`, and pods that name an image are
@@ -20,6 +20,7 @@ use crate::exec::ExecOutput;
 pub enum Runtime {
     Containerd,
     CriO,
+    Kcontainer,
     Docker,
     Podman,
 }
@@ -30,6 +31,7 @@ impl Runtime {
         match self {
             Runtime::Containerd => "containerd",
             Runtime::CriO => "cri-o",
+            Runtime::Kcontainer => "pertisk-kcontainer",
             Runtime::Docker => "docker",
             Runtime::Podman => "podman",
         }
@@ -39,6 +41,7 @@ impl Runtime {
         match name {
             "containerd" => Some(Runtime::Containerd),
             "cri-o" | "crio" => Some(Runtime::CriO),
+            "kcontainer" | "pertisk-kcontainer" => Some(Runtime::Kcontainer),
             "docker" => Some(Runtime::Docker),
             "podman" => Some(Runtime::Podman),
             _ => None,
@@ -51,6 +54,7 @@ impl Runtime {
         match self {
             Runtime::Containerd => Some("containerd"),
             Runtime::CriO => Some("crio"),
+            Runtime::Kcontainer => Some("pertisk-kcontainer"),
             Runtime::Docker => Some("docker"),
             Runtime::Podman => None,
         }
@@ -61,9 +65,27 @@ impl Runtime {
         match self {
             Runtime::Containerd => &["containerd", "ctr", "crictl"],
             Runtime::CriO => &["crio", "crictl"],
+            Runtime::Kcontainer => &["kcontainerd", "crictl"],
             Runtime::Docker => &["docker"],
             Runtime::Podman => &["podman"],
         }
+    }
+
+    /// CRI Unix socket that must exist for auto-detect. `None` for engines
+    /// that are not CRI sockets.
+    fn cri_socket(self) -> Option<&'static str> {
+        match self {
+            Runtime::Kcontainer => Some("/run/pertisk-kcontainer/kcontainer.sock"),
+            _ => None,
+        }
+    }
+
+    /// True when start/stop/exec go through `crictl`.
+    fn uses_crictl(self) -> bool {
+        matches!(
+            self,
+            Runtime::Containerd | Runtime::CriO | Runtime::Kcontainer
+        )
     }
 }
 
@@ -75,9 +97,9 @@ pub struct Host {
 /// Find the container runtime this node runs.
 ///
 /// `PERTISK_CRI=off` disables the hook. `PERTISK_CRI=<name>` forces one runtime
-/// (`containerd`, `cri-o`, `docker`, `podman`) and only checks that its binaries
-/// exist. Unset, the first running runtime wins, in the order CRI-O, containerd,
-/// Docker, Podman.
+/// (`containerd`, `cri-o`, `kcontainer`, `docker`, `podman`) and only checks that
+/// its binaries exist. Unset, the first running runtime wins, in the order CRI-O,
+/// containerd, kcontainer, Docker, Podman.
 pub fn host_runtime() -> Option<Host> {
     let forced_env = std::env::var("PERTISK_CRI").ok();
     if forced_env.as_deref() == Some("off") {
@@ -86,7 +108,13 @@ pub fn host_runtime() -> Option<Host> {
     let forced = forced_env.as_deref().and_then(Runtime::from_name);
     let candidates = match forced {
         Some(rt) => vec![rt],
-        None => vec![Runtime::CriO, Runtime::Containerd, Runtime::Docker, Runtime::Podman],
+        None => vec![
+            Runtime::CriO,
+            Runtime::Containerd,
+            Runtime::Kcontainer,
+            Runtime::Docker,
+            Runtime::Podman,
+        ],
     };
     candidates.into_iter().find_map(|rt| {
         let usable = if forced.is_some() {
@@ -113,6 +141,7 @@ pub fn node_runtime_version() -> String {
 fn is_running(rt: Runtime) -> bool {
     rt.binaries().iter().all(|bin| has_binary(bin))
         && rt.unit().map(unit_active).unwrap_or(true)
+        && rt.cri_socket().map(|sock| Path::new(sock).exists()).unwrap_or(true)
 }
 
 fn has_binary(name: &str) -> bool {
@@ -133,6 +162,7 @@ fn version_of(rt: Runtime) -> Option<String> {
     let (bin, args): (&str, &[&str]) = match rt {
         Runtime::Containerd => ("ctr", &["--version"]),
         Runtime::CriO => ("crio", &["--version"]),
+        Runtime::Kcontainer => ("kcontainerd", &["--version"]),
         Runtime::Docker => ("docker", &["--version"]),
         Runtime::Podman => ("podman", &["--version"]),
     };
@@ -203,8 +233,8 @@ pub fn start_container(namespace: &str, pod_name: &str, pod: &Value) -> StartOut
                 StartOutcome::CreateError(format!("podman run failed for {image}"))
             }
         }
-        // containerd and CRI-O both speak CRI; use crictl so sandboxes get CNI.
-        Runtime::Containerd | Runtime::CriO => {
+        // containerd, CRI-O, and kcontainer speak CRI; use crictl so sandboxes get CNI.
+        Runtime::Containerd | Runtime::CriO | Runtime::Kcontainer => {
             start_cri(namespace, pod_name, pod, image, &cname)
         }
         Runtime::Docker => {
@@ -249,7 +279,7 @@ pub fn stop_pod_grace(namespace: &str, pod_name: &str, timeout_secs: i64) {
     let cname = format!("k8s-{namespace}-{pod_name}");
     let timeout = timeout_secs.max(0);
     match host.runtime {
-        Runtime::CriO | Runtime::Containerd => {
+        Runtime::CriO | Runtime::Containerd | Runtime::Kcontainer => {
             if timeout == 0 {
                 remove_sandboxes_named(namespace, pod_name);
                 return;
@@ -353,8 +383,7 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
         if image_present_locally(img) {
             continue;
         }
-        if run_ok("crictl", &["pull", img]) || run_ok("ctr", &["-n", "k8s.io", "images", "pull", img])
-        {
+        if run_ok("crictl", &["pull", img]) || ctr_pull(img) {
             continue;
         }
         // Last chance: pull may have partially failed after layers existed.
@@ -637,7 +666,7 @@ fn create_container_in_pod(pod_id: &str, container_path: &Path, sandbox_path: &P
             if let Ok(v) = serde_json::from_str::<Value>(&cfg) {
                 if let Some(img) = v["image"]["image"].as_str() {
                     let _ = run_ok("crictl", &["pull", img]);
-                    let _ = run_ok("ctr", &["-n", "k8s.io", "images", "pull", img]);
+                    let _ = ctr_pull(img);
                     return capture("crictl", &["create", pod_id, &cpath, &spath]);
                 }
             }
@@ -1882,11 +1911,11 @@ pub struct SandboxRef {
     pub uid: String,
 }
 
-/// Every pod sandbox on a CRI runtime (containerd / CRI-O); `None` when there
-/// is none or `crictl` fails, so callers never act on a partial view.
+/// Every pod sandbox on a CRI runtime (containerd / CRI-O / kcontainer); `None`
+/// when there is none or `crictl` fails, so callers never act on a partial view.
 pub fn list_sandboxes() -> Option<Vec<SandboxRef>> {
     let host = host_runtime()?;
-    if !matches!(host.runtime, Runtime::CriO | Runtime::Containerd) {
+    if !host.runtime.uses_crictl() {
         return None;
     }
     let out = Command::new("crictl").args(["pods", "-o", "json"]).output().ok()?;
@@ -2352,7 +2381,7 @@ pub fn exec_in_pod_opts(
         };
     };
     match host.runtime {
-        Runtime::Containerd | Runtime::CriO => {
+        Runtime::Containerd | Runtime::CriO | Runtime::Kcontainer => {
             exec_via_crictl(&cname, argv, stdin, tty, interactive)
         }
         Runtime::Docker => exec_via_engine("docker", &cname, argv, stdin, tty, interactive),
@@ -2651,7 +2680,7 @@ pub fn start_exec_in_pod(
         return Err("no container runtime on this node".into());
     };
     let mut cmd = match host.runtime {
-        Runtime::Containerd | Runtime::CriO => {
+        Runtime::Containerd | Runtime::CriO | Runtime::Kcontainer => {
             let id = container_id(&cname).ok_or_else(|| format!("container {cname} not found"))?;
             let mut cmd = Command::new("crictl");
             cmd.arg("exec").arg("-i");
@@ -3069,6 +3098,13 @@ fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
     fs::write(path, bytes)
 }
 
+/// containerd can pull through `ctr` when `crictl pull` misses. kcontainer has
+/// no `ctr`; that path must succeed through CRI alone.
+fn ctr_pull(image: &str) -> bool {
+    host_runtime().is_some_and(|h| h.runtime == Runtime::Containerd)
+        && run_ok("ctr", &["-n", "k8s.io", "images", "pull", image])
+}
+
 fn image_present_locally(image: &str) -> bool {
     if run_ok("crictl", &["inspecti", "-q", image]) {
         return true;
@@ -3092,6 +3128,9 @@ fn image_present_locally(image: &str) -> bool {
 
 /// True only when `ctr -n k8s.io images ls` prints a line for this ref.
 fn ctr_image_listed(image: &str) -> bool {
+    if !host_runtime().is_some_and(|h| h.runtime == Runtime::Containerd) {
+        return false;
+    }
     let out = Command::new("ctr")
         .args(["-n", "k8s.io", "images", "ls", &format!("name=={image}")])
         .output();
@@ -3321,8 +3360,16 @@ mod tests {
     fn scheme_matches_kubernetes_convention() {
         assert_eq!(Runtime::CriO.scheme(), "cri-o");
         assert_eq!(Runtime::Containerd.scheme(), "containerd");
+        assert_eq!(Runtime::Kcontainer.scheme(), "pertisk-kcontainer");
         assert_eq!(Runtime::from_name("crio"), Some(Runtime::CriO));
+        assert_eq!(Runtime::from_name("kcontainer"), Some(Runtime::Kcontainer));
+        assert_eq!(
+            Runtime::from_name("pertisk-kcontainer"),
+            Some(Runtime::Kcontainer)
+        );
         assert_eq!(Runtime::from_name("bogus"), None);
+        assert!(Runtime::Kcontainer.uses_crictl());
+        assert!(!Runtime::Docker.uses_crictl());
     }
 
     #[test]
